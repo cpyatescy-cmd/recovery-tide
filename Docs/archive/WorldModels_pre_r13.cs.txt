@@ -1,0 +1,1891 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace RecoveryTide.Unity
+{
+    /// <summary>
+    /// Vertex-coloured procedural mesh builder (flat-shaded low-poly, RecoveryTide/VertexLit material).
+    /// Model space matches the world convention: local (u, y, v) maps under Set(tileX, tileY, baseY, rot, scale)
+    /// to world (tileX + (u cos - v sin) s, baseY + y s, -(tileY + (u sin + v cos) s)).
+    /// With Reset() (identity) local +u = east, +v = south (world -z), y up.
+    /// Cull Off in both Recovery Tide shaders, so normals decide shading and winding is irrelevant.
+    /// </summary>
+    public class MeshBuilder
+    {
+        public readonly List<Vector3> verts = new List<Vector3>(4096);
+        public readonly List<Vector3> norms = new List<Vector3>(4096);
+        public readonly List<Color> cols = new List<Color>(4096);
+        public readonly List<int> tris = new List<int>(8192);
+
+        // placement transform (tile-space rotation about Y + world translation, uniform scale)
+        public float tileX, tileY, baseY, rotRad, scale = 1f;
+        float cs = 1f, sn = 0f;
+
+        public int VertCount { get { return verts.Count; } }
+        public int TriCount { get { return tris.Count / 3; } }
+        public bool IsEmpty { get { return tris.Count == 0; } }
+        public const double TAU = Math.PI * 2.0;
+
+        public void Set(float tx, float ty, float y, float rot, float s)
+        {
+            tileX = tx; tileY = ty; baseY = y; rotRad = rot; scale = s;
+            cs = (float)Math.Cos(rot); sn = (float)Math.Sin(rot);
+        }
+        public void Reset() { Set(0f, 0f, 0f, 0f, 1f); }
+
+        /// <summary>Local (u, y, v) -> world position.</summary>
+        public Vector3 P(float u, float y, float v)
+        {
+            return new Vector3(tileX + (u * cs - v * sn) * scale, baseY + y * scale, -(tileY + (u * sn + v * cs) * scale));
+        }
+
+        /// <summary>Local direction -> normalized world direction.</summary>
+        public Vector3 D(float du, float dy, float dv)
+        {
+            float x = du * cs - dv * sn, z = -(du * sn + dv * cs);
+            float len = Mathf.Sqrt(x * x + dy * dy + z * z);
+            if (len < 1e-8f) return Vector3.up;
+            return new Vector3(x / len, dy / len, z / len);
+        }
+
+        public int V(Vector3 p, Vector3 n, Color c) { verts.Add(p); norms.Add(n); cols.Add(c); return verts.Count - 1; }
+        public void Tri(int a, int b, int c) { tris.Add(a); tris.Add(b); tris.Add(c); }
+
+        /// <summary>Quad with an explicit normal (world-space points).</summary>
+        public void QuadN(Vector3 a, Vector3 b, Vector3 c, Vector3 d, Vector3 n, Color col)
+        {
+            int i = verts.Count;
+            verts.Add(a); verts.Add(b); verts.Add(c); verts.Add(d);
+            norms.Add(n); norms.Add(n); norms.Add(n); norms.Add(n);
+            cols.Add(col); cols.Add(col); cols.Add(col); cols.Add(col);
+            tris.Add(i); tris.Add(i + 1); tris.Add(i + 2); tris.Add(i); tris.Add(i + 2); tris.Add(i + 3);
+        }
+
+        /// <summary>World-space quad whose normal is oriented away from <paramref name="awayFrom"/>.</summary>
+        public void RawFace(Vector3 a, Vector3 b, Vector3 c, Vector3 d, Vector3 awayFrom, Color col)
+        {
+            Vector3 n = Vector3.Cross(b - a, c - a);
+            if (n.sqrMagnitude < 1e-12f) n = Vector3.Cross(c - a, d - a);
+            if (n.sqrMagnitude < 1e-12f) return;
+            n.Normalize();
+            Vector3 fc = (a + b + c + d) * 0.25f;
+            if (Vector3.Dot(n, fc - awayFrom) < 0f) n = -n;
+            QuadN(a, b, c, d, n, col);
+        }
+
+        /// <summary>World-space triangle whose normal is oriented away from <paramref name="awayFrom"/>.</summary>
+        public void RawTri(Vector3 a, Vector3 b, Vector3 c, Vector3 awayFrom, Color col)
+        {
+            Vector3 n = Vector3.Cross(b - a, c - a);
+            if (n.sqrMagnitude < 1e-12f) return;
+            n.Normalize();
+            Vector3 fc = (a + b + c) / 3f;
+            if (Vector3.Dot(n, fc - awayFrom) < 0f) n = -n;
+            int i = verts.Count;
+            verts.Add(a); verts.Add(b); verts.Add(c);
+            norms.Add(n); norms.Add(n); norms.Add(n);
+            cols.Add(col); cols.Add(col); cols.Add(col);
+            tris.Add(i); tris.Add(i + 1); tris.Add(i + 2);
+        }
+
+        /// <summary>Axis-aligned (to the current transform) box: footprint su x sv centred at (u, v), bottom at y0.</summary>
+        public void Box(float u, float y0, float v, float su, float sv, float sh, Color col) { BoxR(u, y0, v, su, sv, sh, 0f, col, col, col); }
+        public void Box(float u, float y0, float v, float su, float sv, float sh, Color side, Color top) { BoxR(u, y0, v, su, sv, sh, 0f, side, top, side); }
+        public void Box(float u, float y0, float v, float su, float sv, float sh, Color side, Color top, Color bottom) { BoxR(u, y0, v, su, sv, sh, 0f, side, top, bottom); }
+
+        /// <summary>Box rotated about its own vertical (local Y) axis by yawRad.</summary>
+        public void BoxR(float u, float y0, float v, float su, float sv, float sh, float yawRad, Color side, Color top, Color bottom)
+        {
+            float hx = su * 0.5f, hz = sv * 0.5f;
+            float c = (float)Math.Cos(yawRad), s = (float)Math.Sin(yawRad);
+            Vector3[] p = new Vector3[8];
+            for (int i = 0; i < 8; i++)
+            {
+                float a = ((i & 1) == 0) ? -hx : hx, b = ((i & 2) == 0) ? -hz : hz;
+                float du = a * c - b * s, dv = a * s + b * c;
+                float yy = y0 + (((i & 4) == 0) ? 0f : sh);
+                p[i] = P(u + du, yy, v + dv);
+            }
+            Vector3 ctr = P(u, y0 + sh * 0.5f, v);
+            RawFace(p[0], p[1], p[3], p[2], ctr, bottom);
+            RawFace(p[4], p[5], p[7], p[6], ctr, top);
+            RawFace(p[0], p[1], p[5], p[4], ctr, side);
+            RawFace(p[1], p[3], p[7], p[5], ctr, side);
+            RawFace(p[3], p[2], p[6], p[7], ctr, side);
+            RawFace(p[2], p[0], p[4], p[6], ctr, side);
+        }
+
+        /// <summary>Vertical frustum/cone: base centre (u, y0, v), radius r0 at bottom, r1 at top, height h.</summary>
+        public void Cyl(float u, float y0, float v, float r0, float r1, float h, int sides, Color col, Color capCol) { Cyl(u, y0, v, r0, r1, h, sides, col, capCol, false, 0f); }
+        public void Cyl(float u, float y0, float v, float r0, float r1, float h, int sides, Color col, Color capCol, bool bottomCap, float yaw0)
+        {
+            Vector3 axisMid = P(u, y0 + h * 0.5f, v);
+            float step = (float)(TAU / sides);
+            for (int i = 0; i < sides; i++)
+            {
+                float a0 = yaw0 + step * i, a1 = yaw0 + step * (i + 1);
+                float c0 = (float)Math.Cos(a0), s0 = (float)Math.Sin(a0), c1 = (float)Math.Cos(a1), s1 = (float)Math.Sin(a1);
+                Vector3 b0 = P(u + c0 * r0, y0, v + s0 * r0), b1 = P(u + c1 * r0, y0, v + s1 * r0);
+                if (r1 > 1e-4f)
+                {
+                    Vector3 t0 = P(u + c0 * r1, y0 + h, v + s0 * r1), t1 = P(u + c1 * r1, y0 + h, v + s1 * r1);
+                    RawFace(b0, b1, t1, t0, axisMid, col);
+                }
+                else
+                {
+                    Vector3 apex = P(u, y0 + h, v);
+                    RawTri(b0, b1, apex, axisMid, col);
+                }
+            }
+            if (r1 > 1e-4f)
+            {
+                Vector3 tc = P(u, y0 + h, v);
+                int ci = V(tc, Vector3.up, capCol);
+                int prev = -1, first = -1;
+                for (int i = 0; i < sides; i++)
+                {
+                    float a = yaw0 + step * i;
+                    int vi = V(P(u + (float)Math.Cos(a) * r1, y0 + h, v + (float)Math.Sin(a) * r1), Vector3.up, capCol);
+                    if (i == 0) first = vi;
+                    if (prev >= 0) Tri(ci, prev, vi);
+                    prev = vi;
+                }
+                Tri(ci, prev, first);
+            }
+            if (bottomCap && r0 > 1e-4f)
+            {
+                Vector3 bc = P(u, y0, v);
+                int ci = V(bc, Vector3.down, col);
+                int prev = -1, first = -1;
+                for (int i = 0; i < sides; i++)
+                {
+                    float a = yaw0 + step * i;
+                    int vi = V(P(u + (float)Math.Cos(a) * r0, y0, v + (float)Math.Sin(a) * r0), Vector3.down, col);
+                    if (i == 0) first = vi;
+                    if (prev >= 0) Tri(ci, vi, prev);
+                    prev = vi;
+                }
+                Tri(ci, first, prev);
+            }
+        }
+
+        public void Cone(float u, float y0, float v, float r, float h, int sides, Color col) { Cyl(u, y0, v, r, 0f, h, sides, col, col, true, 0f); }
+        public void Cone(float u, float y0, float v, float r, float h, int sides, Color col, float yaw0) { Cyl(u, y0, v, r, 0f, h, sides, col, col, true, yaw0); }
+
+        /// <summary>Low-poly foliage blob centred at (u, yc, v) with radius r.</summary>
+        public void Blob(float u, float yc, float v, float r, Color col, Color topCol, int sides)
+        {
+            float h1 = r * 0.62f, h2 = r * 0.75f;
+            Cyl(u, yc - h1, v, r * 0.52f, r, h1, sides, col, col);
+            Cyl(u, yc, v, r, r * 0.5f, h2, sides, col, topCol);
+        }
+
+        /// <summary>Horizontal drum / wheel / disc between two local points (local coords).</summary>
+        public void Drum(float u0, float y0, float v0, float u1, float y1, float v1, float r, int sides, Color side, Color cap)
+        {
+            Vector3 a = P(u0, y0, v0), b = P(u1, y1, v1);
+            Vector3 axis = b - a;
+            float len = axis.magnitude;
+            if (len < 1e-5f) return;
+            Vector3 ay = axis / len;
+            Vector3 refv = Mathf.Abs(ay.y) < 0.9f ? Vector3.up : Vector3.right;
+            Vector3 ux = Vector3.Cross(ay, refv).normalized;
+            Vector3 uz = Vector3.Cross(ay, ux).normalized;
+            Vector3 mid = (a + b) * 0.5f;
+            float step = (float)(TAU / sides);
+            Vector3[] r0 = new Vector3[sides], r1 = new Vector3[sides];
+            for (int i = 0; i < sides; i++)
+            {
+                float ang = step * i;
+                Vector3 d = ux * (float)Math.Cos(ang) + uz * (float)Math.Sin(ang);
+                r0[i] = a + d * r; r1[i] = b + d * r;
+            }
+            for (int i = 0; i < sides; i++)
+            {
+                int j = (i + 1) % sides;
+                RawFace(r0[i], r0[j], r1[j], r1[i], mid, side);
+            }
+            for (int i = 0; i < sides; i++)
+            {
+                int j = (i + 1) % sides;
+                int c0 = V(a, -ay, cap), i0 = V(r0[i], -ay, cap), j0 = V(r0[j], -ay, cap); Tri(c0, i0, j0);
+                int c1 = V(b, ay, cap), i1 = V(r1[i], ay, cap), j1 = V(r1[j], ay, cap); Tri(c1, i1, j1);
+            }
+        }
+
+        /// <summary>Tapered limb / branch / lattice bar between two local points.</summary>
+        public void Limb(float u0, float y0, float v0, float u1, float y1, float v1, float ra, float rb, int sides, Color col)
+        {
+            Vector3 a = P(u0, y0, v0), b = P(u1, y1, v1);
+            Vector3 axis = b - a;
+            float len = axis.magnitude;
+            if (len < 1e-5f) return;
+            Vector3 ay = axis / len;
+            Vector3 refv = Mathf.Abs(ay.y) < 0.9f ? Vector3.up : Vector3.right;
+            Vector3 ux = Vector3.Cross(ay, refv).normalized;
+            Vector3 uz = Vector3.Cross(ay, ux).normalized;
+            Vector3 mid = (a + b) * 0.5f;
+            float step = (float)(TAU / sides);
+            Vector3[] r0 = new Vector3[sides], r1 = new Vector3[sides];
+            for (int i = 0; i < sides; i++)
+            {
+                float ang = step * i;
+                Vector3 d = ux * (float)Math.Cos(ang) + uz * (float)Math.Sin(ang);
+                r0[i] = a + d * ra; r1[i] = b + d * rb;
+            }
+            for (int i = 0; i < sides; i++)
+            {
+                int j = (i + 1) % sides;
+                RawFace(r0[i], r0[j], r1[j], r1[i], mid, col);
+            }
+        }
+
+        /// <summary>Gable roof: eaves rectangle su x sv at y0, ridge height rh; ridge runs along u (north-south slopes) or along v.</summary>
+        public void Gable(float u, float y0, float v, float su, float sv, float rh, Color roofCol, Color endCol, bool ridgeAlongU)
+        {
+            float hu = su * 0.5f, hv = sv * 0.5f;
+            Vector3 ctr = P(u, y0 + rh * 0.25f, v);
+            if (ridgeAlongU)
+            {
+                Vector3 a = P(u - hu, y0, v - hv), b = P(u + hu, y0, v - hv), c = P(u + hu, y0 + rh, v), d = P(u - hu, y0 + rh, v);
+                RawFace(a, b, c, d, ctr, roofCol);
+                Vector3 e = P(u + hu, y0, v + hv), f = P(u - hu, y0, v + hv), g = P(u - hu, y0 + rh, v), h = P(u + hu, y0 + rh, v);
+                RawFace(e, f, g, h, ctr, roofCol);
+                RawTri(P(u - hu, y0, v - hv), P(u - hu, y0, v + hv), P(u - hu, y0 + rh, v), ctr, endCol);
+                RawTri(P(u + hu, y0, v - hv), P(u + hu, y0, v + hv), P(u + hu, y0 + rh, v), ctr, endCol);
+                // small ridge cap
+                Box(u, y0 + rh - 0.02f, v, su + 0.04f, 0.07f, 0.05f, endCol, endCol);
+            }
+            else
+            {
+                Vector3 a = P(u - hu, y0, v - hv), b = P(u - hu, y0, v + hv), c = P(u, y0 + rh, v + hv), d = P(u, y0 + rh, v - hv);
+                RawFace(a, b, c, d, ctr, roofCol);
+                Vector3 e = P(u + hu, y0, v + hv), f = P(u + hu, y0, v - hv), g = P(u, y0 + rh, v - hv), h = P(u, y0 + rh, v + hv);
+                RawFace(e, f, g, h, ctr, roofCol);
+                RawTri(P(u - hu, y0, v - hv), P(u + hu, y0, v - hv), P(u, y0 + rh, v - hv), ctr, endCol);
+                RawTri(P(u - hu, y0, v + hv), P(u + hu, y0, v + hv), P(u, y0 + rh, v + hv), ctr, endCol);
+                Box(u, y0 + rh - 0.02f, v, 0.07f, sv + 0.04f, 0.05f, endCol, endCol);
+            }
+        }
+
+        /// <summary>Sloped rectangular panel (solar panel, sign, ramp) spanning u0..u1 at v0..v1 with heights yA at v0 and yB at v1.</summary>
+        public void Slope(float u0, float u1, float v0, float v1, float yA, float yB, Color col, Color edge)
+        {
+            Vector3 a = P(u0, yB, v1), b = P(u1, yB, v1), c = P(u1, yA, v0), d = P(u0, yA, v0);
+            Vector3 n = D(0f, 1f, (yB - yA) / Mathf.Max(0.01f, v1 - v0) * -1f);
+            if (n.y < 0f) n = -n;
+            QuadN(a, b, c, d, n, col);
+            if (edge.a > 0.5f)
+            {
+                Vector3 off = D(0f, -0.035f, 0f) * 0.01f;
+                QuadN(a + off, b + off, c + off, d + off, -n, edge);
+            }
+        }
+
+        public Mesh ToMesh(string name)
+        {
+            Mesh m = new Mesh();
+            m.name = name;
+            if (verts.Count > 65000) m.indexFormat = IndexFormat.UInt32;
+            m.SetVertices(verts);
+            m.SetNormals(norms);
+            m.SetColors(cols);
+            m.SetTriangles(tris, 0, true);
+            m.RecalculateBounds();
+            return m;
+        }
+    }
+
+    /// <summary>
+    /// Procedural Recovery Tide models (GDD 13.2): 16 buildings + scaffold + rubble, 9 unit kinds (+ far proxy),
+    /// 4 raiders, 14 POI shells, 4 key sites x 3 states, trees, props, urban massing, cache stack, rings, HP bars, gates.
+    /// All builders are static; Build*Model returns a fresh local-space Mesh (origin = footprint centre, y = 0),
+    /// Add* methods draw through a MeshBuilder at its current placement transform (batched static world mesh).
+    /// </summary>
+    public static class WorldModels
+    {
+        // ---------------------------------------------------------------- palette (GDD 13.3)
+        public static Color Hex(uint rgb) { return new Color(((rgb >> 16) & 255) / 255f, ((rgb >> 8) & 255) / 255f, (rgb & 255) / 255f, 1f); }
+        public static Color Mul(Color c, float f) { return new Color(Mathf.Clamp01(c.r * f), Mathf.Clamp01(c.g * f), Mathf.Clamp01(c.b * f), 1f); }
+        public static Color Mix(Color a, Color b, float t) { return new Color(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, 1f); }
+
+        public static readonly Color Sand = Hex(0xD9C79A), Khaki = Hex(0xC9BC93), Olive = Hex(0x6E7A4A), OliveDk = Hex(0x4F5A36), OliveLt = Hex(0x8C9A5B);
+        public static readonly Color Teal = Hex(0x3FA7A0), TealDk = Hex(0x2A7570), TealLt = Hex(0x63C4BC), Orange = Hex(0xE08A3C), OrangeDk = Hex(0xB3672A);
+        public static readonly Color White = Hex(0xEDE6D2), Bone = Hex(0xD3CCB8), Cyan = Hex(0x5FC6D6), CyanDk = Hex(0x3A96A8), Green = Hex(0x7CD98E), GreenDk = Hex(0x4F9A62);
+        public static readonly Color Red = Hex(0xE5604A), RedDk = Hex(0xB8443A), Amber = Hex(0xF2B84B), AmberDk = Hex(0xC98F2E), Gold = Hex(0xE3B94E);
+        public static readonly Color Steel = Hex(0x8A8F86), SteelDk = Hex(0x5F6560), Blue = Hex(0x6FA8E0), BlueDk = Hex(0x3E6EA6), Gunmetal = Hex(0x4B5057), GunLt = Hex(0x676D76);
+        public static readonly Color Rust = Hex(0x8C4A32), Crimson = Hex(0xB33A32), CrimsonDk = Hex(0x7E2A26), Ochre = Hex(0xC9953C);
+        public static readonly Color Concrete = Hex(0xA9A698), ConcreteDk = Hex(0x7C7A70), Rock = Hex(0x6E6C6A), Asphalt = Hex(0x3E444C), AsphaltLt = Hex(0x4D535B);
+        public static readonly Color RoofSlate = Hex(0x4B5660), Terracotta = Hex(0xB0603F), RoofBrown = Hex(0x6E4E3C), Wood = Hex(0x8A6A48), WoodDk = Hex(0x6A5038);
+        public static readonly Color Trunk = Hex(0x5E4A36), Glass = Hex(0xBFE0EA), Window = Hex(0xFFE6A0), WindowDim = Hex(0x42525C), Tyre = Hex(0x24272B);
+        public static readonly Color PineA = Hex(0x35503A), PineB = Hex(0x40603F), PineC = Hex(0x4C7048), LeafA = Hex(0x4F7A44), LeafB = Hex(0x5E8E4C), LeafC = Hex(0x72A258);
+        public static readonly Color PalmA = Hex(0x4E8A4A), PalmB = Hex(0x66A455), DeadA = Hex(0x7A6C5C), DeadB = Hex(0x5E5348);
+        public static readonly Color WallWarm = Hex(0xBDB6A2), WallCool = Hex(0xA9B0AC), WallDark = Hex(0x8E938C);
+
+        // ---------------------------------------------------------------- materials
+        public static Shader VertexShader()
+        {
+            Shader sh = Resources.Load<Shader>("RTShaders/RTVertexLit");
+            if (sh == null) sh = Shader.Find("RecoveryTide/VertexLit");
+            return sh;
+        }
+        public static Shader LitTextureShader()
+        {
+            Shader sh = Resources.Load<Shader>("RTShaders/RTLitTexture");
+            if (sh == null) sh = Shader.Find("RecoveryTide/LitTexture");
+            return sh;
+        }
+
+        /// <summary>Shared VertexLit material instance (Resources/RTMaterials/VertexLit or a new material from the Resources shader).</summary>
+        public static Material CreateVertexMaterial()
+        {
+            Material src = Resources.Load<Material>("RTMaterials/VertexLit");
+            Material m = src != null ? new Material(src) : (VertexShader() != null ? new Material(VertexShader()) : null);
+            if (m != null && m.HasProperty("_Tint")) m.SetColor("_Tint", Color.white);
+            return m;
+        }
+
+        /// <summary>Ground material instance (Resources/RTMaterials/GroundLit or a new material from the Resources shader) with _MainTex = tex.</summary>
+        public static Material CreateGroundMaterial(Texture2D tex)
+        {
+            Material src = Resources.Load<Material>("RTMaterials/GroundLit");
+            Material m = src != null ? new Material(src) : (LitTextureShader() != null ? new Material(LitTextureShader()) : null);
+            if (m != null)
+            {
+                if (m.HasProperty("_Tint")) m.SetColor("_Tint", Color.white);
+                if (tex != null && m.HasProperty("_MainTex")) m.SetTexture("_MainTex", tex);
+            }
+            return m;
+        }
+
+        public static GameObject MakeMeshObject(string name, Mesh mesh, Material mat, Transform parent, bool castShadows, bool receiveShadows)
+        {
+            GameObject go = new GameObject(name);
+            if (parent != null) go.transform.SetParent(parent, false);
+            go.AddComponent<MeshFilter>().sharedMesh = mesh;
+            MeshRenderer mr = go.AddComponent<MeshRenderer>();
+            mr.sharedMaterial = mat;
+            mr.shadowCastingMode = castShadows ? ShadowCastingMode.On : ShadowCastingMode.Off;
+            mr.receiveShadows = receiveShadows;
+            mr.lightProbeUsage = LightProbeUsage.Off;
+            mr.reflectionProbeUsage = ReflectionProbeUsage.Off;
+            return go;
+        }
+
+        // ================================================================ BUILDINGS (2x2 footprint, local origin = centre)
+        public static Mesh BuildBuildingMesh(string key, int state, float progress)
+        {
+            MeshBuilder m = NewLocal();
+            if (state == 1) AddScaffold(m, progress);
+            else if (state == 2) AddRubble(m, key != null ? key.GetHashCode() : 7);
+            else AddBuilding(m, key);
+            return m.ToMesh("bld_" + (key ?? "camp") + (state == 1 ? "_site" : (state == 2 ? "_rubble" : "")));
+        }
+
+        public static MeshBuilder NewLocal() { MeshBuilder m = new MeshBuilder(); m.Reset(); return m; }
+
+        public static void AddBuilding(MeshBuilder m, string key)
+        {
+            switch (key)
+            {
+                case "camp": BCamp(m); break;
+                case "hq": BHq(m); break;
+                case "depot": BDepot(m); break;
+                case "hub": BHub(m); break;
+                case "power": BPower(m); break;
+                case "water": BWater(m); break;
+                case "farm": BFarm(m); break;
+                case "workshop": BWorkshop(m); break;
+                case "recovery": BRecovery(m); break;
+                case "tower": BTower(m); break;
+                case "garage": BGarage(m); break;
+                case "helipad": BHelipad(m); break;
+                case "barracks": BBarracks(m); break;
+                case "clinic": BClinic(m); break;
+                case "comms": BComms(m); break;
+                case "natcap": BNatcap(m); break;
+                default: BDepot(m); break;
+            }
+        }
+
+        static void Slab(MeshBuilder m, float y, float half, Color col)
+        {
+            m.Box(0f, 0f, 0f, half * 2f, half * 2f, y, col, Mul(col, 1.06f), Mul(col, 0.85f));
+        }
+
+        static void WinRow(MeshBuilder m, float u0, float du, int n, float y, float v, float w, float h, Color c)
+        {
+            for (int i = 0; i < n; i++) m.Box(u0 + du * i, y, v, w, 0.06f, h, c);
+        }
+
+        static void Beacon(MeshBuilder m, float u, float y, float v, Color col, float h)
+        {
+            m.Box(u, y, v, 0.22f, 0.22f, 0.06f, SteelDk);
+            m.Box(u, y + 0.06f, v, 0.14f, 0.14f, h, col, col);
+        }
+
+        static void Flag(MeshBuilder m, float u, float y, float v, float h, Color col)
+        {
+            m.Box(u, y, v, 0.045f, 0.045f, h, SteelDk);
+            m.Box(u + 0.14f, y + h - 0.26f, v, 0.30f, 0.035f, 0.2f, col, Mul(col, 1.1f));
+        }
+
+        static void BCamp(MeshBuilder m)
+        {
+            Color canvas = Sand, canvasDk = Hex(0xBBA97E), bag = Hex(0xB5A27A), bagDk = Hex(0x95845F), door = Hex(0x4A4034);
+            // sandbag corner posts
+            m.Box(-0.86f, 0f, 0.80f, 0.46f, 0.2f, 0.17f, bagDk, bag); m.Box(0.86f, 0f, 0.80f, 0.46f, 0.2f, 0.17f, bagDk, bag);
+            m.Box(-0.86f, 0f, -0.80f, 0.46f, 0.2f, 0.17f, bagDk, bag); m.Box(0.86f, 0f, -0.80f, 0.46f, 0.2f, 0.17f, bagDk, bag);
+            m.Box(-0.86f, 0.17f, 0.80f, 0.3f, 0.16f, 0.12f, bag, bag);
+            // tents (4-sided canvas pyramids)
+            m.Cone(-0.48f, 0.02f, -0.36f, 0.44f, 0.62f, 4, canvas, 0.785398f);
+            m.Cone(0.42f, 0.02f, -0.42f, 0.38f, 0.54f, 4, canvasDk, 0.785398f);
+            m.Cone(-0.06f, 0.02f, 0.34f, 0.48f, 0.68f, 4, canvas, 0.785398f);
+            m.Box(-0.06f, 0f, 0.68f, 0.2f, 0.05f, 0.3f, door, door);
+            m.Box(-0.48f, 0f, 0.02f, 0.16f, 0.05f, 0.22f, door, door);
+            // admin hut with gabled roof, window and teal stripe
+            m.Box(0.52f, 0f, 0.44f, 0.64f, 0.5f, 0.42f, Khaki, Khaki);
+            m.Box(0.52f, 0.30f, 0.44f, 0.68f, 0.54f, 0.05f, Teal);
+            m.Gable(0.52f, 0.42f, 0.44f, 0.74f, 0.6f, 0.22f, Olive, OliveDk, true);
+            m.Box(0.52f, 0.15f, 0.70f, 0.22f, 0.05f, 0.14f, Window);
+            // flag + crates
+            Flag(m, -0.86f, 0f, 0.42f, 1.5f, Teal);
+            m.Box(-0.48f, 0f, 0.72f, 0.24f, 0.22f, 0.2f, Amber, Gold);
+            m.Box(-0.22f, 0f, 0.76f, 0.2f, 0.2f, 0.16f, Wood, WoodDk);
+        }
+
+        static void BHq(MeshBuilder m)
+        {
+            Color wall = WallWarm, band = Teal, bandDk = TealDk, roof = Gold;
+            Slab(m, 0.08f, 0.86f, Concrete);
+            // two-storey command post
+            m.Box(0f, 0.08f, -0.05f, 1.36f, 1.0f, 1.08f, wall, wall);
+            m.Box(0f, 0.08f, -0.05f, 1.42f, 1.06f, 0.16f, bandDk, band);           // plinth band
+            m.Box(0f, 0.62f, -0.05f, 1.42f, 1.06f, 0.12f, band, TealLt);           // storey band
+            WinRow(m, -0.48f, 0.32f, 4, 0.34f, 0.47f, 0.2f, 0.16f, Window);
+            WinRow(m, -0.48f, 0.32f, 4, 0.84f, 0.47f, 0.2f, 0.16f, Glass);
+            WinRow(m, -0.44f, 0f, 1, 0.34f, 0.47f, 0.22f, 0.3f, GlsDoor());       // entrance
+            // hip roof (pyramid) in gold + teal ridge
+            m.Cyl(0f, 1.16f, -0.05f, 0.98f, 0.28f, 0.42f, 4, roof, Mul(roof, 1.12f), false, 0.785398f);
+            m.Box(0f, 1.56f, -0.05f, 0.3f, 0.3f, 0.08f, bandDk, band);
+            // entrance canopy
+            m.Box(0f, 0.36f, 0.56f, 0.62f, 0.34f, 0.06f, band, TealLt);
+            m.Box(-0.28f, 0.08f, 0.68f, 0.06f, 0.06f, 0.3f, SteelDk); m.Box(0.28f, 0.08f, 0.68f, 0.06f, 0.06f, 0.3f, SteelDk);
+            // radio mast + beacon
+            m.Box(0.5f, 1.16f, -0.4f, 0.05f, 0.05f, 0.8f, SteelDk);
+            m.Box(0.5f, 1.86f, -0.4f, 0.14f, 0.14f, 0.1f, Red, Red);
+            m.Limb(0.5f, 1.5f, -0.4f, 0.66f, 1.5f, -0.4f, 0.025f, 0.025f, 4, SteelDk);
+            // side wing
+            m.Box(-0.78f, 0.08f, 0.3f, 0.4f, 0.62f, 0.62f, WallCool, WallCool);
+            m.Box(-0.78f, 0.70f, 0.3f, 0.46f, 0.68f, 0.07f, bandDk, band);
+            m.Box(-0.78f, 0.3f, 0.61f, 0.2f, 0.05f, 0.14f, Window);
+        }
+        static Color GlsDoor() { return Hex(0x3A4A50); }
+
+        static void BDepot(MeshBuilder m)
+        {
+            Color acc = Orange, accDk = OrangeDk, wall = WallCool;
+            Slab(m, 0.08f, 0.88f, ConcreteDk);
+            // main warehouse hall
+            m.Box(-0.12f, 0.08f, -0.12f, 1.3f, 1.05f, 0.78f, wall, wall);
+            m.Box(-0.12f, 0.66f, -0.12f, 1.36f, 1.1f, 0.14f, acc, Mul(acc, 1.12f));     // orange fascia
+            m.Box(-0.12f, 0.80f, -0.12f, 1.24f, 0.98f, 0.08f, SteelDk, Steel);            // flat roof
+            // loading dock doors (dark) + canopy
+            m.Box(-0.42f, 0.08f, 0.42f, 0.34f, 0.06f, 0.46f, Hex(0x39434A), Hex(0x39434A));
+            m.Box(0.16f, 0.08f, 0.42f, 0.34f, 0.06f, 0.46f, Hex(0x39434A), Hex(0x39434A));
+            m.Box(-0.12f, 0.58f, 0.56f, 1.1f, 0.34f, 0.06f, accDk, acc);
+            // stacked containers in the yard
+            m.Box(0.62f, 0.08f, 0.52f, 0.5f, 0.34f, 0.3f, Teal, TealLt);
+            m.Box(0.62f, 0.38f, 0.52f, 0.46f, 0.3f, 0.28f, Amber, Gold);
+            m.Box(0.18f, 0.08f, 0.72f, 0.36f, 0.26f, 0.24f, Khaki, Sand);
+            // roof vents + amber beacon
+            m.Box(-0.4f, 0.88f, -0.3f, 0.2f, 0.2f, 0.16f, Steel, Steel);
+            Beacon(m, 0.42f, 0.88f, 0.22f, Amber, 0.22f);
+            // side ramp
+            m.Box(-0.83f, 0.08f, 0.2f, 0.2f, 0.5f, 0.12f, ConcreteDk, Concrete);
+        }
+
+        static void BHub(MeshBuilder m)
+        {
+            Color wall = WallWarm, band = Teal, gold = Gold, goldDk = AmberDk;
+            Slab(m, 0.1f, 0.9f, Concrete);
+            // terraced main block
+            m.Box(-0.1f, 0.1f, -0.08f, 1.42f, 1.12f, 0.86f, wall, wall);
+            m.Box(-0.1f, 0.1f, -0.08f, 1.48f, 1.18f, 0.14f, TealDk, band);
+            m.Box(-0.1f, 0.62f, -0.08f, 1.48f, 1.18f, 0.1f, band, TealLt);
+            WinRow(m, -0.52f, 0.28f, 5, 0.3f, 0.50f, 0.18f, 0.16f, Window);
+            WinRow(m, -0.52f, 0.28f, 5, 0.76f, 0.50f, 0.18f, 0.12f, Glass);
+            // upper tier + gold hip roof
+            m.Box(-0.12f, 0.96f, -0.1f, 0.86f, 0.72f, 0.42f, wall, wall);
+            m.Box(-0.12f, 1.02f, -0.1f, 0.9f, 0.76f, 0.1f, band, TealLt);
+            WinRow(m, -0.36f, 0.24f, 3, 1.2f, 0.28f, 0.16f, 0.12f, Window);
+            m.Cyl(-0.12f, 1.38f, -0.1f, 0.68f, 0.16f, 0.42f, 4, gold, Mul(gold, 1.12f), false, 0.785398f);
+            m.Box(-0.12f, 1.78f, -0.1f, 0.12f, 0.12f, 0.3f, goldDk, gold);
+            // satellite dish on the roof corner
+            m.Limb(0.5f, 0.96f, -0.36f, 0.5f, 1.24f, -0.36f, 0.04f, 0.04f, 5, SteelDk);
+            m.Drum(0.5f, 1.3f, -0.5f, 0.5f, 1.42f, -0.22f, 0.24f, 8, White, Bone);
+            m.Limb(0.5f, 1.36f, -0.36f, 0.5f, 1.5f, -0.08f, 0.02f, 0.02f, 4, SteelDk);
+            // side annex with gold roof + teal beacon
+            m.Box(0.66f, 0.1f, 0.42f, 0.44f, 0.56f, 0.52f, WallCool, WallCool);
+            m.Gable(0.66f, 0.62f, 0.42f, 0.52f, 0.64f, 0.2f, gold, goldDk, false);
+            Beacon(m, -0.62f, 0.96f, 0.42f, TealLt, 0.3f);
+            Beacon(m, 0.66f, 0.82f, 0.42f, Amber, 0.18f);
+            Flag(m, -0.84f, 0.1f, 0.78f, 1.4f, Teal);
+        }
+
+        static void BPower(MeshBuilder m)
+        {
+            Color acc = Amber, accDk = AmberDk, wall = WallDark;
+            Slab(m, 0.08f, 0.88f, ConcreteDk);
+            m.Box(-0.28f, 0.08f, 0.1f, 0.95f, 0.95f, 0.62f, wall, wall);
+            m.Box(-0.28f, 0.08f, 0.1f, 1.0f, 1.0f, 0.14f, accDk, acc);
+            m.Box(-0.28f, 0.68f, 0.1f, 0.88f, 0.88f, 0.06f, SteelDk, Steel);
+            WinRow(m, -0.58f, 0.3f, 3, 0.36f, 0.58f, 0.2f, 0.14f, Window);
+            // twin cooling stacks with amber bands
+            m.Cyl(0.42f, 0.08f, -0.42f, 0.26f, 0.2f, 1.35f, 10, Concrete, ConcreteDk);
+            m.Cyl(0.42f, 0.72f, -0.42f, 0.245f, 0.23f, 0.14f, 10, acc, acc);
+            m.Cyl(0.42f, 1.2f, -0.42f, 0.21f, 0.22f, 0.1f, 10, accDk, accDk);
+            m.Cyl(0.42f, 0.08f, 0.2f, 0.2f, 0.16f, 1.0f, 10, Concrete, ConcreteDk);
+            m.Cyl(0.42f, 0.6f, 0.2f, 0.195f, 0.18f, 0.12f, 10, acc, acc);
+            // transformer + lightning mast
+            m.Box(-0.66f, 0.08f, -0.5f, 0.34f, 0.42f, 0.4f, SteelDk, Steel);
+            m.Cyl(-0.66f, 0.48f, -0.5f, 0.05f, 0.03f, 0.26f, 6, Bone, Bone);
+            m.Box(0.05f, 0.08f, 0.66f, 0.3f, 0.3f, 0.34f, acc, Mul(acc, 1.15f));
+            Beacon(m, -0.62f, 0.74f, 0.36f, Amber, 0.2f);
+            m.Limb(-0.66f, 0.56f, -0.5f, -0.4f, 0.74f, -0.1f, 0.02f, 0.02f, 4, SteelDk);
+        }
+
+        static void BWater(MeshBuilder m)
+        {
+            Color acc = Cyan, accDk = CyanDk;
+            Slab(m, 0.08f, 0.88f, ConcreteDk);
+            // two reclaimer tanks with cyan bands + water tops
+            m.Cyl(-0.38f, 0.08f, -0.2f, 0.5f, 0.5f, 0.86f, 12, Bone, White);
+            m.Cyl(-0.38f, 0.26f, -0.2f, 0.52f, 0.52f, 0.14f, 12, acc, acc);
+            m.Cyl(-0.38f, 0.72f, -0.2f, 0.515f, 0.515f, 0.12f, 12, accDk, accDk);
+            m.Cyl(-0.38f, 0.94f, -0.2f, 0.36f, 0.36f, 0.02f, 12, acc, acc);
+            m.Cyl(0.42f, 0.08f, -0.36f, 0.38f, 0.38f, 0.66f, 12, Bone, White);
+            m.Cyl(0.42f, 0.3f, -0.36f, 0.395f, 0.395f, 0.12f, 12, acc, acc);
+            m.Cyl(0.42f, 0.74f, -0.36f, 0.27f, 0.27f, 0.02f, 12, acc, acc);
+            // pump house
+            m.Box(-0.42f, 0.08f, 0.56f, 0.62f, 0.44f, 0.46f, WallWarm, WallWarm);
+            m.Box(-0.42f, 0.52f, 0.56f, 0.68f, 0.5f, 0.07f, accDk, acc);
+            m.Box(-0.42f, 0.24f, 0.79f, 0.2f, 0.05f, 0.14f, Window);
+            // pipes
+            m.Limb(-0.38f, 0.22f, 0.32f, 0.2f, 0.22f, 0.46f, 0.07f, 0.07f, 6, accDk);
+            m.Limb(0.2f, 0.22f, 0.46f, 0.42f, 0.3f, -0.0f, 0.07f, 0.07f, 6, accDk);
+            m.Limb(-0.38f, 0.3f, 0.3f, -0.38f, 0.3f, -0.0f, 0.06f, 0.06f, 6, SteelDk);
+            Beacon(m, 0.66f, 0.08f, 0.62f, Cyan, 0.3f);
+        }
+
+        static void BFarm(MeshBuilder m)
+        {
+            Color acc = Green, accDk = GreenDk, glass = Hex(0xB9E0C0);
+            Slab(m, 0.08f, 0.88f, Hex(0x7A6A50));
+            // hydroponic greenhouse (two gabled glass halls)
+            m.Box(-0.4f, 0.08f, -0.2f, 0.72f, 1.3f, 0.42f, Bone, Bone);
+            m.Gable(-0.4f, 0.5f, -0.2f, 0.8f, 1.36f, 0.34f, glass, accDk, false);
+            m.Box(-0.4f, 0.2f, 0.46f, 0.5f, 0.06f, 0.26f, Hex(0x3F5544), Hex(0x3F5544));
+            m.Box(0.42f, 0.08f, -0.44f, 0.62f, 0.86f, 0.44f, Bone, Bone);
+            m.Gable(0.42f, 0.52f, -0.44f, 0.7f, 0.92f, 0.28f, acc, Mul(acc, 1.1f), true);
+            m.Box(0.42f, 0.08f, -0.44f, 0.66f, 0.9f, 0.1f, accDk, acc);
+            // open crop rows (green strips) + water tank
+            for (int i = 0; i < 3; i++) m.Box(0.42f, 0.08f, 0.16f + i * 0.2f, 0.56f, 0.12f, 0.14f, acc, acc);
+            m.Cyl(-0.74f, 0.08f, 0.62f, 0.14f, 0.14f, 0.5f, 8, Cyan, CyanDk);
+            Beacon(m, 0.74f, 0.08f, 0.72f, Green, 0.26f);
+        }
+
+        static void BWorkshop(MeshBuilder m)
+        {
+            Color acc = Orange, wall = Steel, wallDk = SteelDk;
+            Slab(m, 0.08f, 0.88f, ConcreteDk);
+            // saw-tooth workshop shed: three bays with sloped roofs
+            m.Box(0f, 0.08f, -0.1f, 1.5f, 1.2f, 0.6f, wall, wall);
+            m.Box(0f, 0.08f, -0.1f, 1.56f, 1.26f, 0.14f, wallDk, Steel);
+            m.Box(0f, 0.56f, -0.16f, 1.56f, 0.34f, 0.05f, acc, Mul(acc, 1.1f));
+            for (int i = 0; i < 3; i++)
+            {
+                float u = -0.48f + i * 0.48f;
+                m.Slope(u - 0.22f, u + 0.22f, -0.5f, 0.22f, 0.82f, 0.62f, wallDk, acc);
+                m.Box(u, 0.62f, 0.28f, 0.42f, 0.05f, 0.22f, Hex(0x35414A), Hex(0x35414A));
+            }
+            // front roll doors + orange machine + chimney
+            m.Box(-0.4f, 0.08f, 0.52f, 0.5f, 0.06f, 0.42f, Hex(0x39434A), Hex(0x39434A));
+            m.Box(0.32f, 0.08f, 0.56f, 0.5f, 0.36f, 0.34f, acc, Mul(acc, 1.12f));
+            m.Cyl(0.62f, 0.08f, -0.56f, 0.12f, 0.1f, 1.25f, 8, wallDk, SteelDk);
+            m.Cyl(0.62f, 1.18f, -0.56f, 0.125f, 0.125f, 0.08f, 8, acc, acc);
+            // crane arm
+            m.Limb(0.0f, 0.68f, -0.5f, 0.44f, 1.02f, -0.1f, 0.05f, 0.04f, 5, acc);
+            m.Limb(0.44f, 1.02f, -0.1f, 0.44f, 0.72f, -0.1f, 0.015f, 0.015f, 4, SteelDk);
+            m.Box(0.44f, 0.62f, -0.1f, 0.1f, 0.1f, 0.1f, acc, acc);
+        }
+
+        static void BRecovery(MeshBuilder m)
+        {
+            Color acc = Hex(0xD9955A), accDk = Hex(0xA96C36), wall = WallWarm;
+            Slab(m, 0.08f, 0.88f, ConcreteDk);
+            m.Box(-0.2f, 0.08f, -0.2f, 1.2f, 0.95f, 0.66f, wall, wall);
+            m.Gable(-0.2f, 0.74f, -0.2f, 1.3f, 1.05f, 0.32f, acc, accDk, true);
+            m.Box(-0.2f, 0.08f, -0.2f, 1.26f, 1.0f, 0.14f, accDk, acc);
+            m.Box(-0.2f, 0.2f, 0.28f, 0.46f, 0.06f, 0.36f, Hex(0x39434A), Hex(0x39434A));
+            m.Box(0.36f, 0.2f, 0.28f, 0.22f, 0.06f, 0.2f, Window);
+            // sorting silo + conveyor + material pile
+            m.Cyl(0.56f, 0.08f, -0.44f, 0.26f, 0.24f, 0.95f, 10, acc, Mul(acc, 1.12f));
+            m.Cyl(0.56f, 0.5f, -0.44f, 0.265f, 0.26f, 0.1f, 10, accDk, accDk);
+            m.Limb(0.3f, 0.3f, -0.1f, 0.56f, 0.66f, -0.4f, 0.05f, 0.05f, 4, SteelDk);
+            m.Box(-0.44f, 0.08f, 0.56f, 0.42f, 0.36f, 0.26f, Sand, Khaki);
+            m.Box(0.1f, 0.08f, 0.62f, 0.3f, 0.28f, 0.2f, Khaki, Sand);
+            m.Box(0.46f, 0.08f, 0.6f, 0.32f, 0.3f, 0.3f, acc, Mul(acc, 1.12f));
+            Beacon(m, -0.68f, 0.74f, 0.4f, acc, 0.24f);
+        }
+
+        static void BTower(MeshBuilder m)
+        {
+            Color olive = Olive, bag = Hex(0xBFAE86), bagDk = Hex(0x97865F);
+            Slab(m, 0.08f, 0.8f, ConcreteDk);
+            // base bunker + legs
+            m.Box(0f, 0.08f, 0f, 0.78f, 0.78f, 0.34f, OliveDk, Olive);
+            m.Box(0f, 0.08f, 0f, 0.86f, 0.86f, 0.12f, bagDk, bag);
+            // sandbag ring
+            m.Box(-0.56f, 0.08f, 0.52f, 0.36f, 0.18f, 0.16f, bagDk, bag); m.Box(0.56f, 0.08f, 0.52f, 0.36f, 0.18f, 0.16f, bagDk, bag);
+            m.Box(-0.56f, 0.08f, -0.52f, 0.36f, 0.18f, 0.16f, bagDk, bag); m.Box(0.56f, 0.08f, -0.52f, 0.36f, 0.18f, 0.16f, bagDk, bag);
+            // tower shaft + top platform
+            m.Box(0f, 0.42f, 0f, 0.62f, 0.62f, 0.95f, Olive, OliveLt);
+            m.Box(0f, 1.02f, 0f, 0.68f, 0.68f, 0.07f, OliveDk, OliveDk);
+            m.Box(0f, 1.37f, 0f, 0.96f, 0.96f, 0.1f, OliveDk, Olive);
+            // parapet + gun turret + barrel
+            m.Box(-0.42f, 1.47f, 0.42f, 0.14f, 0.5f, 0.18f, bagDk, bag); m.Box(0.42f, 1.47f, 0.42f, 0.14f, 0.5f, 0.18f, bagDk, bag);
+            m.Box(-0.42f, 1.47f, -0.42f, 0.14f, 0.5f, 0.18f, bagDk, bag); m.Box(0.42f, 1.47f, -0.42f, 0.14f, 0.5f, 0.18f, bagDk, bag);
+            m.Cyl(0f, 1.47f, 0f, 0.3f, 0.26f, 0.26f, 8, OliveDk, Olive);
+            m.Limb(0f, 1.66f, 0.12f, 0f, 1.72f, 0.72f, 0.055f, 0.04f, 6, SteelDk);
+            m.Box(0.2f, 1.76f, -0.2f, 0.14f, 0.14f, 0.14f, Window, Window);
+            // ladder hint + antenna
+            m.Box(-0.36f, 0.42f, 0.2f, 0.05f, 0.14f, 0.95f, SteelDk);
+            m.Box(0.26f, 1.47f, -0.3f, 0.04f, 0.04f, 0.6f, SteelDk);
+            m.Box(0.26f, 2.03f, -0.3f, 0.1f, 0.1f, 0.08f, Red, Red);
+        }
+
+        static void BGarage(MeshBuilder m)
+        {
+            Color wall = Hex(0x757B6B), wallDk = Hex(0x565C4E), acc = OliveLt;
+            Slab(m, 0.08f, 0.9f, ConcreteDk);
+            m.Box(0f, 0.08f, -0.1f, 1.5f, 1.18f, 0.86f, wall, wall);
+            m.Box(0f, 0.9f, -0.1f, 1.58f, 1.26f, 0.1f, wallDk, SteelDk);
+            m.Box(0f, 0.62f, -0.1f, 1.56f, 1.24f, 0.1f, acc, Mul(acc, 1.08f));
+            // three open bays (dark mouths) with olive lintels
+            for (int i = 0; i < 3; i++)
+            {
+                float u = -0.48f + i * 0.48f;
+                m.Box(u, 0.08f, 0.51f, 0.38f, 0.06f, 0.56f, Hex(0x2E353B), Hex(0x2E353B));
+                m.Box(u, 0.64f, 0.53f, 0.42f, 0.08f, 0.08f, Olive, Olive);
+            }
+            // roof vents + tyre stack + beacon
+            m.Box(-0.4f, 1.0f, -0.36f, 0.3f, 0.3f, 0.14f, SteelDk, Steel);
+            m.Box(0.36f, 1.0f, -0.3f, 0.3f, 0.3f, 0.14f, SteelDk, Steel);
+            m.Drum(0.66f, 0.14f, 0.6f, 0.66f, 0.14f, 0.84f, 0.12f, 8, Tyre, SteelDk);
+            m.Drum(0.66f, 0.3f, 0.6f, 0.66f, 0.3f, 0.84f, 0.12f, 8, Tyre, SteelDk);
+            Beacon(m, -0.66f, 0.08f, 0.72f, OliveLt, 0.24f);
+        }
+
+        static void BHelipad(MeshBuilder m)
+        {
+            Color pad = Hex(0x6F7477), padLt = Hex(0x848A8C), yel = Hex(0xE8C23A);
+            // raised octagonal-ish pad (two slabs)
+            m.Cyl(0f, 0f, 0f, 0.96f, 0.94f, 0.1f, 8, ConcreteDk, pad, false, 0.3927f);
+            m.Cyl(0f, 0.1f, 0f, 0.78f, 0.78f, 0.02f, 8, padLt, padLt, false, 0.3927f);
+            // yellow H
+            m.Box(-0.24f, 0.12f, 0f, 0.12f, 0.62f, 0.025f, yel, yel);
+            m.Box(0.24f, 0.12f, 0f, 0.12f, 0.62f, 0.025f, yel, yel);
+            m.Box(0f, 0.12f, 0f, 0.5f, 0.14f, 0.025f, yel, yel);
+            // perimeter lights
+            for (int i = 0; i < 8; i++)
+            {
+                float a = 0.3927f + i * 0.7854f;
+                m.Box((float)Math.Cos(a) * 0.82f, 0.1f, (float)Math.Sin(a) * 0.82f, 0.08f, 0.08f, 0.06f, (i & 1) == 0 ? Cyan : Amber, (i & 1) == 0 ? Cyan : Amber);
+            }
+            // control hut + windsock
+            m.Box(-0.56f, 0f, -0.6f, 0.5f, 0.44f, 0.52f, WallWarm, WallWarm);
+            m.Box(-0.56f, 0.52f, -0.6f, 0.56f, 0.5f, 0.07f, Orange, Orange);
+            m.Box(-0.56f, 0.24f, -0.37f, 0.26f, 0.05f, 0.16f, Glass);
+            Flag(m, 0.66f, 0.1f, -0.62f, 0.8f, Orange);
+        }
+
+        static void BBarracks(MeshBuilder m)
+        {
+            Color wall = OliveLt, roof = OliveDk, band = Khaki;
+            Slab(m, 0.08f, 0.88f, ConcreteDk);
+            // long pitched-roof hall
+            m.Box(-0.1f, 0.08f, -0.05f, 1.44f, 0.86f, 0.6f, wall, wall);
+            m.Box(-0.1f, 0.08f, -0.05f, 1.5f, 0.92f, 0.14f, OliveDk, Olive);
+            m.Gable(-0.1f, 0.68f, -0.05f, 1.58f, 1.02f, 0.42f, Terracotta, RoofBrown, true);
+            WinRow(m, -0.56f, 0.3f, 4, 0.3f, 0.39f, 0.18f, 0.18f, Window);
+            m.Box(-0.1f, 0.08f, 0.39f, 0.28f, 0.05f, 0.42f, Hex(0x3A3F38), Hex(0x3A3F38));
+            // muster yard: flag + sandbag line + crates
+            Flag(m, 0.7f, 0.08f, 0.56f, 1.25f, Teal);
+            m.Box(0.2f, 0.08f, 0.68f, 0.5f, 0.16f, 0.14f, band, band);
+            m.Box(0.42f, 0.08f, 0.68f, 0.16f, 0.18f, 0.22f, Khaki, Sand);
+            m.Box(-0.68f, 0.08f, 0.66f, 0.36f, 0.3f, 0.26f, Olive, OliveLt);
+        }
+
+        static void BClinic(MeshBuilder m)
+        {
+            Color wall = White, wallDk = Bone, acc = Red;
+            Slab(m, 0.08f, 0.88f, Concrete);
+            m.Box(-0.08f, 0.08f, -0.08f, 1.28f, 0.98f, 0.82f, wall, wall);
+            m.Box(-0.08f, 0.08f, -0.08f, 1.34f, 1.04f, 0.18f, acc, Mul(acc, 1.1f));
+            m.Box(-0.08f, 0.8f, -0.08f, 1.36f, 1.06f, 0.1f, wallDk, White);
+            // red cross on the roof (two crossed bars)
+            m.Box(-0.08f, 0.9f, 0.02f, 0.62f, 0.2f, 0.06f, acc, acc);
+            m.Box(-0.08f, 0.9f, 0.02f, 0.2f, 0.62f, 0.06f, acc, acc);
+            WinRow(m, -0.46f, 0.3f, 4, 0.34f, 0.42f, 0.18f, 0.16f, Glass);
+            WinRow(m, -0.46f, 0.3f, 4, 0.56f, 0.42f, 0.18f, 0.1f, Window);
+            // entrance awning + red cross sign
+            m.Box(-0.08f, 0.38f, 0.56f, 0.66f, 0.34f, 0.06f, acc, Mul(acc, 1.1f));
+            m.Box(-0.08f, 0.08f, 0.42f, 0.26f, 0.05f, 0.3f, Hex(0x41545C), Hex(0x41545C));
+            m.Box(0.06f, 0.44f, 0.72f, 0.2f, 0.04f, 0.07f, acc, acc);
+            m.Box(0.06f, 0.44f, 0.72f, 0.07f, 0.04f, 0.2f, acc, acc);
+            // side annex (pharmacy store) + beacon
+            m.Box(-0.76f, 0.08f, 0.38f, 0.36f, 0.56f, 0.5f, WallCool, White);
+            m.Box(-0.76f, 0.58f, 0.38f, 0.4f, 0.6f, 0.06f, Teal, TealLt);
+            Beacon(m, 0.62f, 0.9f, -0.5f, White, 0.2f);
+        }
+
+        static void BComms(MeshBuilder m)
+        {
+            Color wall = WallCool, acc = Blue, accDk = BlueDk;
+            Slab(m, 0.08f, 0.88f, ConcreteDk);
+            // bunker with blue band
+            m.Box(-0.2f, 0.08f, 0.24f, 1.1f, 0.7f, 0.56f, wall, wall);
+            m.Box(-0.2f, 0.08f, 0.24f, 1.16f, 0.76f, 0.14f, accDk, acc);
+            m.Box(-0.2f, 0.64f, 0.24f, 1.16f, 0.76f, 0.08f, SteelDk, Steel);
+            WinRow(m, -0.56f, 0.36f, 3, 0.32f, 0.6f, 0.2f, 0.14f, Window);
+            // tall lattice mast
+            float bu = 0.46f, bv = -0.4f, top = 2.35f;
+            for (int i = 0; i < 4; i++)
+            {
+                float su = (i & 1) == 0 ? -0.2f : 0.2f, sv = (i & 2) == 0 ? -0.2f : 0.2f;
+                m.Limb(bu + su, 0.08f, bv + sv, bu + su * 0.18f, top, bv + sv * 0.18f, 0.035f, 0.025f, 4, SteelDk);
+            }
+            for (int i = 1; i <= 4; i++)
+            {
+                float t = i / 4.6f, hw = 0.2f - 0.164f * t, y = 0.08f + (top - 0.08f) * t;
+                m.Box(bu, y, bv, hw * 2f + 0.05f, 0.04f, 0.04f, accDk, accDk);
+                m.Box(bu, y, bv, 0.04f, hw * 2f + 0.05f, 0.04f, accDk, accDk);
+            }
+            m.Box(bu, top, bv, 0.04f, 0.04f, 0.42f, SteelDk);
+            m.Box(bu, top + 0.42f, bv, 0.11f, 0.11f, 0.1f, Red, Red);
+            // big dish + small dish
+            m.Drum(-0.34f, 0.86f, -0.44f, -0.34f, 1.04f, -0.16f, 0.34f, 10, White, Bone);
+            m.Drum(0.12f, 0.74f, -0.56f, 0.12f, 0.86f, -0.38f, 0.2f, 8, White, Bone);
+            m.Limb(-0.34f, 0.95f, -0.3f, -0.34f, 1.16f, 0.02f, 0.025f, 0.025f, 4, accDk);
+            // equipment cabinet
+            m.Box(0.62f, 0.08f, 0.5f, 0.3f, 0.4f, 0.42f, accDk, Steel);
+            m.Box(0.62f, 0.24f, 0.71f, 0.16f, 0.04f, 0.14f, Window);
+        }
+
+        static void BNatcap(MeshBuilder m)
+        {
+            Color wall = WallWarm, teal = Teal, gold = Gold, goldDk = AmberDk;
+            Slab(m, 0.1f, 0.9f, Concrete);
+            // stepped podium
+            m.Box(0f, 0.1f, -0.05f, 1.5f, 1.2f, 0.3f, wall, wall);
+            m.Box(0f, 0.1f, -0.05f, 1.56f, 1.26f, 0.12f, TealDk, teal);
+            m.Box(0f, 0.36f, -0.05f, 1.34f, 1.04f, 0.06f, gold, Mul(gold, 1.1f));
+            // portico columns at front
+            for (int i = 0; i < 5; i++) m.Cyl(-0.52f + i * 0.26f, 0.42f, 0.5f, 0.055f, 0.05f, 0.56f, 6, White, White);
+            m.Box(0f, 0.94f, 0.52f, 1.2f, 0.24f, 0.08f, gold, gold);
+            // central tower
+            m.Box(0f, 0.42f, -0.14f, 0.8f, 0.68f, 1.5f, wall, wall);
+            m.Box(0f, 0.42f, -0.14f, 0.86f, 0.74f, 0.14f, teal, TealLt);
+            m.Box(0f, 1.04f, -0.14f, 0.86f, 0.74f, 0.12f, gold, Mul(gold, 1.1f));
+            m.Box(0f, 1.62f, -0.14f, 0.86f, 0.74f, 0.12f, teal, TealLt);
+            WinRow(m, -0.26f, 0.26f, 3, 0.62f, 0.21f, 0.14f, 0.22f, Window);
+            WinRow(m, -0.26f, 0.26f, 3, 1.26f, 0.21f, 0.14f, 0.2f, Glass);
+            // crown + spire
+            m.Cyl(0f, 1.92f, -0.14f, 0.52f, 0.2f, 0.34f, 4, teal, TealLt, false, 0.785398f);
+            m.Cyl(0f, 2.26f, -0.14f, 0.24f, 0.04f, 0.72f, 6, gold, gold);
+            m.Box(0f, 2.96f, -0.14f, 0.1f, 0.1f, 0.12f, Gold, Gold);
+            // side wings with gold roofs + flags
+            m.Box(-0.66f, 0.42f, -0.2f, 0.34f, 0.86f, 0.56f, WallCool, WallCool);
+            m.Gable(-0.66f, 0.98f, -0.2f, 0.42f, 0.94f, 0.2f, gold, goldDk, false);
+            m.Box(0.66f, 0.42f, -0.2f, 0.34f, 0.86f, 0.56f, WallCool, WallCool);
+            m.Gable(0.66f, 0.98f, -0.2f, 0.42f, 0.94f, 0.2f, gold, goldDk, false);
+            Flag(m, -0.74f, 0.1f, 0.72f, 1.55f, Teal);
+            Flag(m, 0.74f, 0.1f, 0.72f, 1.55f, Gold);
+        }
+
+        /// <summary>bld_site: low concrete base + timber/steel scaffold frame growing with progress (0..1).</summary>
+        public static void AddScaffold(MeshBuilder m, float progress)
+        {
+            if (progress < 0f) progress = 0f; else if (progress > 1f) progress = 1f;
+            Slab(m, 0.12f, 0.82f, Concrete);
+            m.Box(0f, 0.12f, 0f, 1.42f, 1.42f, 0.06f, ConcreteDk, Concrete);
+            Color frame = Hex(0xC9A05A), frameDk = Hex(0x9A7740);
+            float h = 0.35f + 0.95f * progress;
+            // corner posts + top beams
+            m.Box(-0.62f, 0.18f, -0.62f, 0.09f, 0.09f, h, frame, frameDk); m.Box(0.62f, 0.18f, -0.62f, 0.09f, 0.09f, h, frame, frameDk);
+            m.Box(-0.62f, 0.18f, 0.62f, 0.09f, 0.09f, h, frame, frameDk); m.Box(0.62f, 0.18f, 0.62f, 0.09f, 0.09f, h, frame, frameDk);
+            m.Box(0f, 0.18f + h - 0.05f, -0.62f, 1.33f, 0.08f, 0.08f, frameDk, frame);
+            m.Box(0f, 0.18f + h - 0.05f, 0.62f, 1.33f, 0.08f, 0.08f, frameDk, frame);
+            m.Box(-0.62f, 0.18f + h - 0.05f, 0f, 0.08f, 1.33f, 0.08f, frameDk, frame);
+            m.Box(0.62f, 0.18f + h - 0.05f, 0f, 0.08f, 1.33f, 0.08f, frameDk, frame);
+            if (progress > 0.25f)
+            {
+                m.Limb(-0.62f, 0.2f, 0.62f, 0.62f, 0.2f + h - 0.08f, 0.62f, 0.03f, 0.03f, 4, frameDk);
+                m.Box(-0.62f, 0.18f + h * 0.5f, 0f, 0.06f, 1.2f, 0.06f, frame);
+                m.Box(0.62f, 0.18f + h * 0.5f, 0f, 0.06f, 1.2f, 0.06f, frame);
+            }
+            // rising inner walls (grey block) + material crates
+            if (progress > 0.08f) m.Box(0f, 0.18f, 0f, 1.02f, 1.02f, 0.12f + 0.85f * progress, Hex(0x9B9A90), Hex(0xAFAEA2));
+            m.Box(0.78f, 0.18f, 0.66f, 0.3f, 0.24f, 0.2f, Amber, Gold);
+            m.Box(0.8f, 0.18f, 0.34f, 0.24f, 0.24f, 0.18f, Wood, WoodDk);
+        }
+
+        /// <summary>Destroyed building: rubble pile + broken corner stubs (uses a deterministic seed).</summary>
+        public static void AddRubble(MeshBuilder m, int seed)
+        {
+            Slab(m, 0.08f, 0.84f, ConcreteDk);
+            uint s = unchecked((uint)seed * 2654435761u + 1013904223u);
+            Color[] cols = new Color[] { Concrete, ConcreteDk, Rock, RoofSlate, WoodDk };
+            m.Box(-0.4f, 0.08f, -0.36f, 0.6f, 0.5f, 0.22f, ConcreteDk, Concrete);
+            m.Box(0.36f, 0.08f, 0.3f, 0.5f, 0.42f, 0.16f, Concrete, ConcreteDk);
+            m.Box(0.42f, 0.08f, -0.4f, 0.5f, 0.34f, 0.42f, ConcreteDk, Rock);
+            for (int i = 0; i < 9; i++)
+            {
+                s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+                float u = -0.62f + ((s & 255) / 255f) * 1.24f;
+                s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+                float v = -0.62f + ((s & 255) / 255f) * 1.24f;
+                s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+                float sz = 0.16f + ((s & 127) / 127f) * 0.26f;
+                float sh = 0.08f + ((s >> 8) & 63) / 63f * 0.18f;
+                m.BoxR(u, 0.08f, v, sz, sz * 0.8f, sh, ((s >> 16) & 255) * 0.024f, cols[i % cols.Length], Mul(cols[i % cols.Length], 1.1f), cols[i % cols.Length]);
+            }
+        }
+
+        // ================================================================ UNITS (Recovery Task Force; local nose = +v)
+        public static Mesh BuildUnitMesh(string kind, bool lod)
+        {
+            MeshBuilder m = NewLocal();
+            AddUnit(m, kind, lod);
+            return m.ToMesh("unit_" + (kind ?? "eng") + (lod ? "_lod" : ""));
+        }
+
+        public static void AddUnit(MeshBuilder m, string kind, bool lod)
+        {
+            if (lod) { UnitProxy(m, kind); return; }
+            switch (kind)
+            {
+                case "eng": UEng(m); break;
+                case "sec": USec(m); break;
+                case "med": UMed(m); break;
+                case "trk": UTruck(m); break;
+                case "apc": UAPC(m); break;
+                case "ifv": UIfv(m); break;
+                case "rig": URig(m); break;
+                case "drone": UDrone(m); break;
+                case "hel": UHel(m); break;
+                default: UEng(m); break;
+            }
+        }
+
+        static void UnitProxy(MeshBuilder m, string kind)
+        {
+            Color c = Olive, accent = Teal; bool vehicle = false;
+            switch (kind)
+            {
+                case "eng": c = Orange; accent = Khaki; break;
+                case "sec": c = Olive; accent = Khaki; break;
+                case "med": c = White; accent = Red; break;
+                case "trk": c = Trunk; accent = Khaki; vehicle = true; break;
+                case "apc": c = Olive; accent = OliveDk; vehicle = true; break;
+                case "ifv": c = OliveDk; accent = Teal; vehicle = true; break;
+                case "rig": c = Orange; accent = Hex(0xD9955A); vehicle = true; break;
+                case "drone": c = TealLt; accent = White; break;
+                case "hel": c = Olive; accent = Teal; vehicle = true; break;
+            }
+            if (kind == "drone" || kind == "hel")
+            {
+                m.Box(0f, 0.5f, 0f, 0.5f, 0.5f, 0.16f, c, accent);
+                m.Box(0f, 0.5f, 0f, 0.16f, 0.95f, 0.06f, SteelDk, SteelDk);
+                m.Cyl(0f, 0.4f, 0f, 0.34f, 0.3f, 0.06f, 8, Steel, Steel);
+            }
+            else if (vehicle)
+            {
+                m.Box(0f, 0.08f, 0f, 0.42f, 0.8f, 0.26f, c, Mul(c, 1.12f));
+                m.Box(0f, 0.34f, 0.12f, 0.34f, 0.36f, 0.14f, accent, accent);
+            }
+            else
+            {
+                m.Cyl(0f, 0f, 0f, 0.34f, 0.34f, 0.05f, 10, accent, accent);
+                m.Box(0f, 0.05f, 0f, 0.34f, 0.3f, 0.36f, c, accent);
+            }
+        }
+
+        static void Figure(MeshBuilder m, float u, float v, float y0, float s, Color legs, Color torso, Color vest, Color helmet, bool pack, Color packCol)
+        {
+            m.Box(u, y0, v, 0.115f * s, 0.085f * s, 0.13f * s, legs, legs);
+            m.Box(u, y0 + 0.13f * s, v, 0.17f * s, 0.115f * s, 0.15f * s, torso, torso);
+            m.Box(u, y0 + 0.155f * s, v, 0.19f * s, 0.13f * s, 0.075f * s, vest, vest);
+            m.Box(u, y0 + 0.28f * s, v, 0.13f * s, 0.13f * s, 0.11f * s, helmet, helmet);
+            if (pack) m.Box(u, y0 + 0.15f * s, v - 0.095f * s, 0.145f * s, 0.07f * s, 0.15f * s, packCol, Mul(packCol, 1.15f));
+        }
+
+        static void UEng(MeshBuilder m)
+        {
+            Color legs = OliveDk, torso = Khaki, vest = Orange, helm = White;
+            Figure(m, -0.13f, 0.04f, 0f, 0.95f, legs, torso, vest, helm, true, OrangeDk);
+            Figure(m, 0.10f, -0.06f, 0f, 0.95f, legs, torso, vest, helm, true, OrangeDk);
+            // raised tool arm + toolbox + stake
+            m.Box(-0.26f, 0.30f, 0.12f, 0.06f, 0.06f, 0.24f, OrangeDk, Amber);          // shovel handle
+            m.Box(-0.26f, 0.14f, 0.2f, 0.12f, 0.05f, 0.14f, Steel, Steel);              // spade blade
+            m.Box(0.20f, 0f, 0.2f, 0.26f, 0.16f, 0.16f, Amber, Gold);                   // toolbox
+            m.Box(0.20f, 0.16f, 0.2f, 0.2f, 0.05f, 0.04f, SteelDk, SteelDk);
+            m.Box(0.02f, 0f, 0.26f, 0.05f, 0.05f, 0.14f, SteelDk, SteelDk);              // marker stake
+        }
+
+        static void USec(MeshBuilder m)
+        {
+            Color legs = OliveDk, torso = Olive, vest = Khaki, helm = OliveDk;
+            Figure(m, -0.15f, 0.02f, 0f, 0.95f, legs, torso, vest, helm, true, OliveLt);
+            Figure(m, 0.13f, -0.04f, 0f, 0.95f, legs, torso, vest, helm, true, OliveLt);
+            Figure(m, 0.0f, 0.16f, 0f, 0.95f, legs, torso, vest, Khaki, false, OliveLt);
+            // rifles
+            m.Box(-0.06f, 0.2f, 0.26f, 0.035f, 0.3f, 0.045f, SteelDk, SteelDk);
+            m.Box(0.24f, 0.2f, 0.14f, 0.035f, 0.3f, 0.045f, SteelDk, SteelDk);
+            m.Box(0.1f, 0.2f, 0.32f, 0.035f, 0.26f, 0.045f, SteelDk, SteelDk);
+            // ammo crate
+            m.Box(-0.24f, 0f, -0.2f, 0.22f, 0.16f, 0.14f, OliveDk, Olive);
+        }
+
+        static void UMed(MeshBuilder m)
+        {
+            Color legs = Bone, torso = White, vest = Red, helm = White;
+            Figure(m, -0.12f, 0.03f, 0f, 0.95f, legs, torso, vest, helm, true, White);
+            Figure(m, 0.11f, -0.05f, 0f, 0.95f, legs, torso, vest, helm, true, White);
+            // red crosses on the packs + med crate
+            m.Box(-0.12f, 0.2f, -0.15f, 0.09f, 0.03f, 0.03f, Red, Red); m.Box(-0.12f, 0.17f, -0.15f, 0.03f, 0.03f, 0.09f, Red, Red);
+            m.Box(0.11f, 0.2f, -0.23f, 0.09f, 0.03f, 0.03f, Red, Red); m.Box(0.11f, 0.17f, -0.23f, 0.03f, 0.03f, 0.09f, Red, Red);
+            m.Box(0.02f, 0f, 0.24f, 0.26f, 0.16f, 0.14f, White, Bone);
+            m.Box(0.02f, 0.05f, 0.325f, 0.1f, 0.02f, 0.035f, Red, Red); m.Box(0.02f, 0.05f, 0.325f, 0.035f, 0.02f, 0.1f, Red, Red);
+        }
+
+        static void Axle(MeshBuilder m, float u, float y, float v, float halfW, float r)
+        {
+            m.Drum(u - halfW, y, v, u + halfW, y, v, r, 8, Tyre, SteelDk);
+        }
+
+        static void UTruck(MeshBuilder m)
+        {
+            Color body = Olive, bodyDk = OliveDk, cargo = Khaki;
+            Axle(m, 0f, 0.075f, 0.2f, 0.34f, 0.075f); Axle(m, 0f, 0.075f, -0.2f, 0.34f, 0.075f);
+            m.Box(0f, 0.09f, 0f, 0.32f, 0.78f, 0.08f, SteelDk, SteelDk);                   // chassis
+            m.Box(0f, 0.16f, 0.22f, 0.34f, 0.26f, 0.2f, body, body);                       // cab
+            m.Box(0f, 0.27f, 0.355f, 0.28f, 0.04f, 0.1f, Glass, Glass);                    // windscreen
+            m.Box(0f, 0.36f, 0.22f, 0.36f, 0.28f, 0.04f, Khaki, Khaki);                    // cab roof
+            m.Box(0f, 0.17f, -0.2f, 0.36f, 0.42f, 0.07f, bodyDk, bodyDk);                  // bed base
+            m.Box(0f, 0.24f, -0.2f, 0.32f, 0.36f, 0.16f, cargo, Sand);                     // tarp cargo
+            m.Box(-0.17f, 0.24f, -0.2f, 0.04f, 0.4f, 0.1f, body, body);
+            m.Box(0.17f, 0.24f, -0.2f, 0.04f, 0.4f, 0.1f, body, body);
+            m.Box(0f, 0.11f, 0.4f, 0.34f, 0.05f, 0.07f, Teal, TealLt);                     // bumper accent
+            m.Box(0.1f, 0.36f, 0.3f, 0.05f, 0.05f, 0.05f, Amber, Amber);
+        }
+
+        static void UAPC(MeshBuilder m)
+        {
+            Color hull = Olive, hullDk = OliveDk;
+            Axle(m, 0f, 0.085f, 0.27f, 0.4f, 0.085f); Axle(m, 0f, 0.085f, 0.0f, 0.4f, 0.085f); Axle(m, 0f, 0.085f, -0.27f, 0.4f, 0.085f);
+            m.Box(0f, 0.1f, 0f, 0.38f, 0.82f, 0.16f, hull, hull);                          // lower hull
+            m.Box(0f, 0.26f, -0.02f, 0.3f, 0.66f, 0.12f, hullDk, hull);                     // upper hull
+            m.Box(0f, 0.2f, 0.36f, 0.34f, 0.12f, 0.08f, hullDk, hullDk);                    // sloped nose hint
+            m.Box(0f, 0.24f, 0.42f, 0.26f, 0.05f, 0.055f, Glass, Glass);
+            m.Box(0f, 0.38f, 0.02f, 0.2f, 0.24f, 0.09f, hullDk, hull);                      // turret
+            m.Limb(0f, 0.43f, 0.12f, 0f, 0.46f, 0.42f, 0.03f, 0.025f, 5, SteelDk);          // gun barrel
+            m.Box(-0.2f, 0.14f, 0f, 0.03f, 0.6f, 0.06f, Teal, Teal);                        // teal side stripe
+            m.Box(0.2f, 0.14f, 0f, 0.03f, 0.6f, 0.06f, Teal, Teal);
+            m.Box(0.1f, 0.47f, -0.2f, 0.03f, 0.03f, 0.24f, SteelDk);                        // antenna
+        }
+
+        static void UIfv(MeshBuilder m)
+        {
+            Color hull = Olive, hullDk = OliveDk, track = Hex(0x2C3034);
+            m.Box(-0.22f, 0.02f, 0f, 0.1f, 0.9f, 0.16f, track, track);                     // tracks
+            m.Box(0.22f, 0.02f, 0f, 0.1f, 0.9f, 0.16f, track, track);
+            m.Box(0f, 0.1f, 0f, 0.36f, 0.86f, 0.16f, hull, hull);
+            m.Box(0f, 0.26f, -0.04f, 0.3f, 0.62f, 0.1f, hullDk, hull);
+            m.Box(0f, 0.36f, -0.02f, 0.22f, 0.26f, 0.09f, hullDk, hull);
+            m.Limb(0f, 0.42f, 0.1f, 0f, 0.46f, 0.58f, 0.032f, 0.025f, 5, SteelDk);          // main gun
+            m.Box(0f, 0.24f, 0.44f, 0.28f, 0.05f, 0.06f, Glass, Glass);
+            m.Box(-0.185f, 0.16f, 0f, 0.03f, 0.66f, 0.06f, Teal, Teal);
+            m.Box(0.185f, 0.16f, 0f, 0.03f, 0.66f, 0.06f, Teal, Teal);
+            m.Box(-0.08f, 0.45f, -0.18f, 0.03f, 0.03f, 0.26f, SteelDk);
+        }
+
+        static void URig(MeshBuilder m)
+        {
+            Color body = Orange, bodyDk = OrangeDk, steel = SteelDk;
+            Axle(m, 0f, 0.085f, 0.28f, 0.42f, 0.085f); Axle(m, 0f, 0.085f, 0.0f, 0.42f, 0.085f); Axle(m, 0f, 0.085f, -0.28f, 0.42f, 0.085f);
+            m.Box(0f, 0.1f, 0f, 0.38f, 0.9f, 0.12f, steel, steel);
+            m.Box(0f, 0.2f, 0.26f, 0.38f, 0.3f, 0.26f, body, Mul(body, 1.1f));             // cab
+            m.Box(0f, 0.34f, 0.41f, 0.3f, 0.04f, 0.1f, Glass, Glass);
+            m.Box(0f, 0.46f, 0.26f, 0.4f, 0.32f, 0.04f, Khaki, Khaki);
+            m.Box(0f, 0.22f, -0.22f, 0.38f, 0.44f, 0.1f, bodyDk, bodyDk);                  // bed
+            m.Box(0f, 0.32f, -0.3f, 0.3f, 0.24f, 0.14f, Khaki, Sand);                      // salvage load
+            // crane boom + cable + hook
+            m.Box(0.06f, 0.32f, -0.08f, 0.14f, 0.2f, 0.12f, bodyDk, bodyDk);
+            m.Limb(0.04f, 0.42f, -0.08f, 0.04f, 0.86f, 0.18f, 0.045f, 0.035f, 5, OrangeDk);
+            m.Limb(0.04f, 0.86f, 0.18f, 0.04f, 0.6f, 0.22f, 0.014f, 0.014f, 4, steel);
+            m.Box(0.04f, 0.5f, 0.22f, 0.1f, 0.1f, 0.1f, Amber, Gold);
+            m.Box(0f, 0.24f, -0.46f, 0.36f, 0.06f, 0.08f, Amber, Amber);                  // hazard stripe rear
+            m.Box(0f, 0.32f, -0.02f, 0.1f, 0.1f, 0.16f, bodyDk, bodyDk);                  // winch
+        }
+
+        static void UDrone(MeshBuilder m)
+        {
+            float hover = 0.52f;
+            m.Box(0f, hover, 0f, 0.18f, 0.22f, 0.075f, Teal, White);
+            m.Box(0f, hover + 0.075f, 0f, 0.1f, 0.14f, 0.03f, White, White);
+            m.Box(0f, hover - 0.06f, 0.06f, 0.07f, 0.07f, 0.06f, SteelDk, Glass);          // camera gimbal
+            for (int i = 0; i < 4; i++)
+            {
+                float su = (i & 1) == 0 ? -1f : 1f, sv = (i & 2) == 0 ? -1f : 1f;
+                m.Limb(0f, hover + 0.03f, 0f, su * 0.24f, hover + 0.05f, sv * 0.24f, 0.02f, 0.018f, 4, SteelDk);
+                m.Cyl(su * 0.24f, hover + 0.06f, sv * 0.24f, 0.13f, 0.13f, 0.014f, 8, Steel, SteelDk);
+                m.Box(su * 0.24f, hover + 0.03f, sv * 0.24f, 0.04f, 0.04f, 0.04f, TealDk, TealDk);
+            }
+            m.Box(0f, hover - 0.02f, -0.12f, 0.05f, 0.05f, 0.05f, Amber, Amber);
+        }
+
+        static void UHel(MeshBuilder m)
+        {
+            Color body = Olive, bodyDk = OliveDk;
+            // skids
+            m.Box(-0.14f, 0.0f, 0.02f, 0.04f, 0.62f, 0.04f, SteelDk, SteelDk);
+            m.Box(0.14f, 0.0f, 0.02f, 0.04f, 0.62f, 0.04f, SteelDk, SteelDk);
+            m.Limb(-0.14f, 0.04f, 0.16f, -0.1f, 0.16f, 0.16f, 0.02f, 0.02f, 4, SteelDk); m.Limb(0.14f, 0.04f, 0.16f, 0.1f, 0.16f, 0.16f, 0.02f, 0.02f, 4, SteelDk);
+            m.Limb(-0.14f, 0.04f, -0.2f, -0.1f, 0.16f, -0.2f, 0.02f, 0.02f, 4, SteelDk); m.Limb(0.14f, 0.04f, -0.2f, 0.1f, 0.16f, -0.2f, 0.02f, 0.02f, 4, SteelDk);
+            // cabin + nose
+            m.Box(0f, 0.16f, 0.04f, 0.32f, 0.62f, 0.3f, body, body);
+            m.Box(0f, 0.2f, 0.37f, 0.28f, 0.06f, 0.14f, Glass, Glass);                    // cockpit glass
+            m.Box(0f, 0.44f, 0.02f, 0.34f, 0.56f, 0.035f, Khaki, Khaki);                  // roof
+            m.Box(-0.165f, 0.24f, 0f, 0.03f, 0.5f, 0.07f, Teal, Teal);                    // teal stripe
+            m.Box(0.165f, 0.24f, 0f, 0.03f, 0.5f, 0.07f, Teal, Teal);
+            // tail boom + fin + tail rotor
+            m.Limb(0f, 0.32f, -0.26f, 0f, 0.4f, -0.78f, 0.07f, 0.035f, 6, body);
+            m.Box(0f, 0.38f, -0.8f, 0.04f, 0.2f, 0.26f, bodyDk, Teal);
+            m.Drum(-0.06f, 0.46f, -0.82f, 0.06f, 0.46f, -0.82f, 0.13f, 8, SteelDk, Steel);
+            // mast + main rotor blades + hub
+            m.Cyl(0f, 0.47f, 0.04f, 0.06f, 0.05f, 0.12f, 6, SteelDk, SteelDk);
+            m.BoxR(0f, 0.6f, 0.04f, 1.36f, 0.09f, 0.025f, 0.3f, SteelDk, SteelDk, SteelDk);
+            m.BoxR(0f, 0.6f, 0.04f, 1.36f, 0.09f, 0.025f, 1.87f, SteelDk, SteelDk, SteelDk);
+            m.Cyl(0f, 0.58f, 0.04f, 0.35f, 0.35f, 0.015f, 10, Hex(0x555A60), Hex(0x555A60));
+        }
+
+        // ================================================================ RAIDERS (Vorland Directorate; gunmetal + rust + crimson)
+        public static Mesh BuildRaiderMesh(string kind, bool carrying, bool lod)
+        {
+            MeshBuilder m = NewLocal();
+            AddRaider(m, kind, carrying, lod);
+            return m.ToMesh("rd_" + (kind ?? "squad") + (carrying ? "_loot" : "") + (lod ? "_lod" : ""));
+        }
+
+        public static void AddRaider(MeshBuilder m, string kind, bool carrying) { AddRaider(m, kind, carrying, false); }
+        public static void AddRaider(MeshBuilder m, string kind, bool carrying, bool lod)
+        {
+            Color gm = Gunmetal, gmDk = Hex(0x35393F), rust = Rust, crim = Crimson, ochre = Ochre, legs = Hex(0x33363B);
+            if (lod)
+            {
+                m.Box(0f, 0.05f, 0f, 0.42f, 0.5f, 0.3f, gm, rust);
+                m.Box(0f, 0.35f, 0f, 0.2f, 0.2f, 0.1f, crim, crim);
+                if (carrying) m.Box(0f, 0.45f, 0f, 0.2f, 0.2f, 0.16f, Amber, Gold);
+                return;
+            }
+            switch (kind)
+            {
+                case "technical": RTechnical(m, carrying); break;
+                case "sapper": RSapper(m, carrying); break;
+                case "column": RColumn(m, carrying); break;
+                default: RSquad(m, carrying); break;
+            }
+        }
+
+        static void LootBundle(MeshBuilder m, float u, float y, float v, float s)
+        {
+            m.Box(u, y, v, 0.26f * s, 0.22f * s, 0.18f * s, Amber, Gold);
+            m.Box(u, y + 0.18f * s, v, 0.2f * s, 0.18f * s, 0.12f * s, Hex(0xD99A3A), Amber);
+            m.Box(u, y + 0.04f * s, v, 0.27f * s, 0.06f * s, 0.06f * s, Hex(0x8A5A22), Hex(0x8A5A22));
+        }
+
+        static void RSquad(MeshBuilder m, bool carrying)
+        {
+            Color legs = Hex(0x33363B), torso = Gunmetal, vest = Crimson, helm = Rust;
+            Figure(m, -0.12f, 0.02f, 0f, 0.95f, legs, torso, vest, helm, true, GunLt);
+            Figure(m, 0.12f, -0.04f, 0f, 0.95f, legs, torso, vest, helm, true, GunLt);
+            m.Box(-0.04f, 0.2f, 0.22f, 0.035f, 0.3f, 0.045f, Hex(0x26292D), Hex(0x26292D));
+            m.Box(0.2f, 0.2f, 0.14f, 0.035f, 0.3f, 0.045f, Hex(0x26292D), Hex(0x26292D));
+            if (carrying) LootBundle(m, 0f, 0.36f, -0.16f, 0.8f);
+        }
+
+        static void RTechnical(MeshBuilder m, bool carrying)
+        {
+            Color body = Rust, bodyDk = Hex(0x6E3A28), gm = Gunmetal;
+            Axle(m, 0f, 0.075f, 0.22f, 0.36f, 0.075f); Axle(m, 0f, 0.075f, -0.2f, 0.36f, 0.075f);
+            m.Box(0f, 0.09f, 0f, 0.34f, 0.8f, 0.1f, gm, gm);
+            m.Box(0f, 0.19f, 0.2f, 0.34f, 0.26f, 0.2f, body, body);
+            m.Box(0f, 0.3f, 0.335f, 0.28f, 0.04f, 0.09f, Hex(0x2E3A40), Hex(0x2E3A40));
+            m.Box(0f, 0.17f, -0.2f, 0.36f, 0.44f, 0.08f, bodyDk, bodyDk);
+            // gun ring + heavy MG
+            m.Limb(0f, 0.2f, -0.1f, 0f, 0.42f, -0.1f, 0.045f, 0.045f, 5, gm);
+            m.Box(0f, 0.42f, -0.1f, 0.14f, 0.2f, 0.1f, gm, GunLt);
+            m.Limb(0f, 0.48f, -0.02f, 0f, 0.54f, 0.38f, 0.028f, 0.024f, 5, Hex(0x26292D));
+            // crimson pennant on a whip pole + ochre stripe
+            m.Box(-0.17f, 0.2f, -0.4f, 0.03f, 0.03f, 0.62f, Hex(0x26292D));
+            m.Box(-0.05f, 0.62f, -0.4f, 0.24f, 0.03f, 0.16f, Crimson, RedDk);
+            m.Box(-0.185f, 0.14f, 0f, 0.03f, 0.56f, 0.05f, Ochre, Ochre);
+            m.Box(0.185f, 0.14f, 0f, 0.03f, 0.56f, 0.05f, Ochre, Ochre);
+            if (carrying) LootBundle(m, 0f, 0.25f, -0.22f, 0.9f);
+        }
+
+        static void RSapper(MeshBuilder m, bool carrying)
+        {
+            Color legs = Hex(0x33363B), torso = Gunmetal, vest = Ochre, helm = Rust;
+            Figure(m, -0.13f, 0.02f, 0f, 0.95f, legs, torso, vest, helm, true, Rust);
+            Figure(m, 0.12f, -0.05f, 0f, 0.95f, legs, torso, vest, helm, true, Rust);
+            // satchel charge held forward: ochre block, crimson stripe, fuse
+            m.Box(0.0f, 0.06f, 0.26f, 0.3f, 0.22f, 0.2f, Ochre, Mul(Ochre, 1.12f));
+            m.Box(0.0f, 0.14f, 0.26f, 0.31f, 0.23f, 0.05f, Crimson, Crimson);
+            m.Limb(0f, 0.26f, 0.3f, 0.06f, 0.38f, 0.34f, 0.018f, 0.012f, 4, Hex(0x26292D));
+            m.Box(0.06f, 0.37f, 0.34f, 0.05f, 0.05f, 0.05f, Amber, Amber);
+            if (carrying) LootBundle(m, -0.02f, 0.38f, -0.14f, 0.75f);
+        }
+
+        static void RColumn(MeshBuilder m, bool carrying)
+        {
+            Color gm = Gunmetal, gmDk = Hex(0x34383E), rust = Rust, crim = Crimson, pipe = Hex(0x26292D);
+            Axle(m, 0f, 0.095f, 0.32f, 0.46f, 0.095f); Axle(m, 0f, 0.095f, 0.02f, 0.46f, 0.095f); Axle(m, 0f, 0.095f, -0.3f, 0.46f, 0.095f);
+            m.Box(0f, 0.1f, 0f, 0.42f, 0.96f, 0.2f, gm, gm);
+            m.Box(0f, 0.3f, -0.06f, 0.34f, 0.68f, 0.16f, gmDk, gm);
+            m.Box(0f, 0.34f, 0.44f, 0.3f, 0.06f, 0.08f, Hex(0x2E3A40), Hex(0x2E3A40));
+            // turret + heavy gun
+            m.Cyl(0f, 0.46f, 0.0f, 0.18f, 0.15f, 0.1f, 8, gmDk, gm);
+            m.Limb(0f, 0.54f, 0.08f, 0f, 0.58f, 0.5f, 0.036f, 0.028f, 5, pipe);
+            // ram bar + spikes
+            m.Box(0f, 0.12f, 0.56f, 0.5f, 0.08f, 0.16f, rust, Mul(rust, 1.15f));
+            for (int i = 0; i < 4; i++) m.Box(-0.18f + i * 0.12f, 0.2f, 0.6f, 0.05f, 0.08f, 0.05f, SteelDk, SteelDk);
+            // twin stacks + crimson stripe + spikes on sides
+            m.Cyl(-0.16f, 0.42f, -0.36f, 0.045f, 0.045f, 0.42f, 6, pipe, pipe);
+            m.Cyl(0.16f, 0.42f, -0.36f, 0.045f, 0.045f, 0.42f, 6, pipe, pipe);
+            m.Box(-0.215f, 0.16f, 0f, 0.03f, 0.86f, 0.07f, crim, crim);
+            m.Box(0.215f, 0.16f, 0f, 0.03f, 0.86f, 0.07f, crim, crim);
+            m.Box(0f, 0.3f, -0.41f, 0.36f, 0.05f, 0.1f, Ochre, Ochre);
+            if (carrying) LootBundle(m, 0f, 0.47f, -0.26f, 1.0f);
+        }
+
+        // ================================================================ POI SHELLS (14 standard site kinds; state 0 = fresh/ruined, 1 = recovered/cleared)
+        public static Mesh BuildPoiMesh(string kind, int state)
+        {
+            MeshBuilder m = NewLocal();
+            AddPoi(m, kind, state);
+            return m.ToMesh("poi_" + (kind ?? "warehouse") + (state > 0 ? "_cleared" : ""));
+        }
+
+        public static void AddPoi(MeshBuilder m, string kind, int state)
+        {
+            bool cleared = state > 0;
+            Color dust = Hex(0x7A7264);
+            // recovered sites: concrete pad cleared of most debris, darker fresh-pour footing
+            if (cleared) m.Box(0f, 0.02f, 0f, 1.86f, 1.86f, 0.06f, Hex(0x9A978A), Hex(0xA8A598));
+            switch (kind)
+            {
+                case "fuel_depot": PoiFuel(m, cleared, dust); break;
+                case "machine": PoiMachine(m, cleared, dust); break;
+                case "hardware": PoiHardware(m, cleared, dust); break;
+                case "vehicle_depot": PoiVehicleDepot(m, cleared, dust); break;
+                case "data": PoiData(m, cleared, dust); break;
+                case "hospital": PoiHospital(m, cleared, dust); break;
+                case "grain": PoiGrain(m, cleared, dust); break;
+                case "watertower": PoiWaterTower(m, cleared, dust); break;
+                case "pharmacy": PoiPharmacy(m, cleared, dust); break;
+                case "police": PoiPolice(m, cleared, dust); break;
+                case "apartments": PoiApartments(m, cleared, dust); break;
+                case "solar": PoiSolar(m, cleared, dust); break;
+                case "relay": PoiRelay(m, cleared, dust); break;
+                default: PoiWarehouse(m, cleared, dust); break;
+            }
+        }
+
+        static void Debris(MeshBuilder m, int n, uint seed, float half, Color[] cols)
+        {
+            uint s = seed * 2654435761u + 2246822519u;
+            for (int i = 0; i < n; i++)
+            {
+                s ^= s << 13; s ^= s >> 17; s ^= s << 5; float u = -half + ((s & 255) / 255f) * half * 2f;
+                s ^= s << 13; s ^= s >> 17; s ^= s << 5; float v = -half + ((s & 255) / 255f) * half * 2f;
+                s ^= s << 13; s ^= s >> 17; s ^= s << 5; float sz = 0.14f + ((s & 127) / 127f) * 0.24f;
+                s ^= s << 13; s ^= s >> 17; s ^= s << 5; float sh = 0.06f + ((s >> 8) & 63) / 63f * 0.14f;
+                Color c = cols[i % cols.Length];
+                m.BoxR(u, 0.03f, v, sz, sz * 0.8f, sh, ((s >> 16) & 255) * 0.024f, c, Mul(c, 1.1f), c);
+            }
+        }
+
+        static void PoiWarehouse(MeshBuilder m, bool cleared, Color dust)
+        {
+            Color wall = Mix(Hex(0x9AA0A0), dust, 0.35f), roof = Mix(RoofSlate, dust, 0.3f);
+            m.Box(-0.1f, 0f, -0.12f, 1.46f, 1.0f, 0.86f, wall, wall);
+            m.Box(-0.1f, 0.86f, -0.12f, 1.5f, 0.6f, 0.06f, roof, roof);                    // half-collapsed roof slab
+            m.Gable(-0.1f, 0.92f, -0.36f, 1.5f, 0.5f, 0.26f, roof, Mix(roof, dust, 0.3f), true);
+            m.Box(-0.44f, 0f, 0.4f, 0.5f, 0.06f, 0.56f, Hex(0x2C3338), Hex(0x2C3338));      // dark loading mouth
+            m.Box(0.3f, 0f, 0.4f, 0.5f, 0.06f, 0.56f, Hex(0x2C3338), Hex(0x2C3338));
+            m.Box(-0.42f, 0.6f, 0.42f, 0.4f, 0.05f, 0.22f, Hex(0x2C3338), Hex(0x2C3338));   // broken wall section
+            m.Box(0.72f, 0f, 0.34f, 0.36f, 0.3f, 0.34f, Mix(Amber, dust, 0.3f), Gold);      // leftover container
+            m.Box(0.46f, 0f, 0.62f, 0.26f, 0.26f, 0.24f, Mix(Wood, dust, 0.2f), WoodDk);
+            if (!cleared) Debris(m, 5, 11, 0.7f, new Color[] { ConcreteDk, Rock, roof });
+        }
+
+        static void PoiFuel(MeshBuilder m, bool cleared, Color dust)
+        {
+            Color tank = Mix(Bone, dust, 0.25f), band = Mix(Red, dust, 0.35f);
+            m.Cyl(-0.4f, 0f, -0.18f, 0.4f, 0.4f, 0.86f, 10, tank, White);
+            m.Cyl(-0.4f, 0.38f, -0.18f, 0.41f, 0.41f, 0.1f, 10, band, band);
+            m.Cyl(-0.4f, 0.72f, -0.18f, 0.41f, 0.41f, 0.08f, 10, Mix(Ochre, dust, 0.3f), Ochre);
+            m.Cyl(0.34f, 0f, -0.34f, 0.34f, 0.34f, 0.7f, 10, Mix(tank, Rust, 0.25f), Rust);
+            m.Cyl(0.34f, 0.3f, -0.34f, 0.35f, 0.35f, 0.1f, 10, band, band);
+            m.Box(0.42f, 0f, 0.48f, 0.56f, 0.44f, 0.42f, Mix(_wallWarm, dust, 0.35f), Steel);
+            m.Box(0.42f, 0.2f, 0.71f, 0.24f, 0.05f, 0.12f, Window);
+            m.Limb(-0.4f, 0.18f, 0.2f, 0.2f, 0.18f, 0.44f, 0.06f, 0.06f, 6, SteelDk);
+            m.Limb(0.2f, 0.18f, 0.44f, 0.34f, 0.2f, 0f, 0.06f, 0.06f, 6, SteelDk);
+            if (!cleared) Debris(m, 4, 23, 0.68f, new Color[] { Rust, SteelDk, tank });
+            else m.Box(-0.74f, 0f, 0.62f, 0.22f, 0.22f, 0.2f, Amber, Gold);
+        }
+
+        static readonly Color _wallWarm = Hex(0xB0A692);
+
+        static void PoiMachine(MeshBuilder m, bool cleared, Color dust)
+        {
+            Color wall = Mix(Steel, dust, 0.3f), roof = Mix(SteelDk, dust, 0.25f);
+            m.Box(-0.12f, 0f, -0.16f, 1.24f, 0.92f, 0.8f, wall, wall);
+            m.Box(-0.12f, 0.8f, -0.16f, 1.34f, 1.0f, 0.08f, roof, Steel);
+            m.Box(-0.12f, 0.5f, 0.3f, 1.28f, 0.06f, 0.07f, Mix(Orange, dust, 0.3f), Orange);  // orange fascia
+            m.Cyl(0.5f, 0.88f, -0.46f, 0.12f, 0.1f, 0.66f, 8, SteelDk, Steel);
+            m.Box(-0.46f, 0f, 0.38f, 0.46f, 0.06f, 0.5f, Hex(0x2D3439), Hex(0x2D3439));   // open bay
+            m.Box(0.24f, 0f, 0.4f, 0.3f, 0.06f, 0.3f, Hex(0x2D3439), Hex(0x2D3439));
+            m.Box(0.6f, 0f, 0.56f, 0.34f, 0.3f, 0.3f, Mix(Orange, dust, 0.25f), Orange);  // press machine
+            m.Box(-0.66f, 0f, 0.58f, 0.3f, 0.26f, 0.24f, Hex(0x9A978A), Concrete);
+            if (!cleared) Debris(m, 5, 37, 0.7f, new Color[] { SteelDk, Concrete, roof });
+            else m.Box(0.68f, 0f, -0.62f, 0.24f, 0.24f, 0.22f, Amber, Gold);
+        }
+
+        static void PoiHardware(MeshBuilder m, bool cleared, Color dust)
+        {
+            Color wall = Mix(Terracotta, dust, 0.4f), roof = Mix(RoofBrown, dust, 0.3f);
+            m.Box(-0.08f, 0f, -0.1f, 1.3f, 0.9f, 0.62f, wall, wall);
+            m.Box(-0.08f, 0.62f, -0.1f, 1.38f, 0.98f, 0.07f, roof, RoofSlate);
+            m.Box(-0.08f, 0.4f, 0.42f, 1.36f, 0.42f, 0.06f, Mix(Teal, dust, 0.3f), Teal);   // awning
+            m.Box(-0.42f, 0f, 0.37f, 0.4f, 0.06f, 0.36f, Hex(0x2E353A), Hex(0x2E353A));
+            m.Box(0.26f, 0f, 0.37f, 0.46f, 0.06f, 0.3f, WindowDim, WindowDim);
+            m.Box(0.6f, 0f, 0.56f, 0.36f, 0.28f, 0.3f, Mix(Wood, dust, 0.25f), WoodDk);     // timber stack
+            m.Box(-0.66f, 0f, 0.58f, 0.26f, 0.34f, 0.24f, Mix(Concrete, dust, 0.3f), Concrete);
+            if (!cleared) Debris(m, 5, 41, 0.66f, new Color[] { Terracotta, ConcreteDk, RoofBrown });
+        }
+
+        static void PoiVehicleDepot(MeshBuilder m, bool cleared, Color dust)
+        {
+            Color roof = Mix(RoofSlate, dust, 0.3f), post = Mix(SteelDk, dust, 0.2f);
+            // open canopy shed
+            m.Box(-0.62f, 0f, -0.56f, 0.1f, 0.1f, 0.72f, post); m.Box(0.5f, 0f, -0.56f, 0.1f, 0.1f, 0.72f, post);
+            m.Box(-0.62f, 0f, 0.06f, 0.1f, 0.1f, 0.72f, post); m.Box(0.5f, 0f, 0.06f, 0.1f, 0.1f, 0.72f, post);
+            m.Box(-0.06f, 0.72f, -0.25f, 1.34f, 0.84f, 0.08f, roof, Steel);
+            m.Box(-0.06f, 0.5f, 0.18f, 1.34f, 0.06f, 0.1f, Mix(Orange, dust, 0.35f), Orange);
+            // wreck cars: two simple shells
+            WreckCar(m, -0.34f, 0.3f, 0.1f, Mix(Rust, dust, 0.3f));
+            WreckCar(m, 0.36f, -0.24f, 1.6f, Mix(Gunmetal, dust, 0.3f));
+            m.Drum(0.52f, 0.02f, 0.4f, 0.52f, 0.02f, 0.62f, 0.13f, 8, Tyre, SteelDk);
+            if (!cleared) Debris(m, 4, 53, 0.66f, new Color[] { Rust, Tyre, SteelDk });
+        }
+
+        static void WreckCar(MeshBuilder m, float u, float v, float yaw, Color col)
+        {
+            m.BoxR(u, 0.06f, v, 0.62f, 0.34f, 0.14f, yaw, col, Mul(col, 1.1f), col);
+            m.BoxR(u, 0.2f, v, 0.34f, 0.3f, 0.12f, yaw, Mix(col, Hex(0x2E3A40), 0.5f), col, col);
+            m.BoxR(u, 0.06f, v, 0.4f, 0.36f, 0.08f, yaw, Tyre, Tyre, Tyre);
+        }
+
+        static void PoiData(MeshBuilder m, bool cleared, Color dust)
+        {
+            Color wall = Mix(SteelDk, dust, 0.25f), acc = Mix(BlueDk, dust, 0.25f);
+            m.Box(-0.2f, 0f, 0.2f, 0.9f, 0.7f, 0.56f, wall, wall);
+            m.Box(-0.2f, 0.56f, 0.2f, 0.96f, 0.76f, 0.07f, acc, Blue);
+            for (int i = 0; i < 4; i++) m.Box(-0.4f + i * 0.13f, 0.26f, 0.56f, 0.07f, 0.05f, 0.18f, (i & 1) == 0 ? Cyan : WindowDim, Cyan);
+            // mast + dishes
+            m.Limb(0.42f, 0f, -0.36f, 0.42f, 1.95f, -0.36f, 0.07f, 0.035f, 6, SteelDk);
+            m.Box(0.42f, 1.3f, -0.36f, 0.44f, 0.04f, 0.04f, SteelDk, SteelDk);
+            m.Box(0.42f, 1.6f, -0.36f, 0.3f, 0.04f, 0.04f, SteelDk, SteelDk);
+            m.Drum(0.42f, 1.05f, -0.46f, 0.42f, 1.2f, -0.18f, 0.26f, 8, White, Bone);
+            m.Drum(0.16f, 0.74f, -0.4f, 0.16f, 0.86f, -0.2f, 0.17f, 8, White, Bone);
+            m.Box(0.42f, 1.95f, -0.36f, 0.09f, 0.09f, 0.08f, Red, Red);
+            if (!cleared) Debris(m, 4, 61, 0.66f, new Color[] { SteelDk, ConcreteDk, BlueDk });
+            else m.Box(0.6f, 0f, 0.6f, 0.22f, 0.22f, 0.2f, Amber, Gold);
+        }
+
+        static void PoiHospital(MeshBuilder m, bool cleared, Color dust)
+        {
+            Color wall = Mix(Bone, dust, 0.22f), acc = Mix(Red, dust, 0.3f);
+            m.Box(-0.1f, 0f, -0.12f, 1.3f, 0.86f, 1.2f, wall, wall);
+            m.Box(-0.1f, 1.2f, -0.12f, 1.36f, 0.92f, 0.08f, ConcreteDk, Concrete);
+            m.Box(0.42f, 0f, -0.12f, 0.44f, 0.86f, 0.5f, Mix(wall, ConcreteDk, 0.4f), ConcreteDk);   // shattered wing corner
+            m.Box(-0.52f, 0.72f, 0.33f, 0.3f, 0.06f, 0.2f, Window); m.Box(-0.2f, 0.72f, 0.33f, 0.3f, 0.06f, 0.2f, WindowDim);
+            m.Box(-0.52f, 0.3f, 0.33f, 0.3f, 0.06f, 0.2f, WindowDim); m.Box(-0.2f, 0.3f, 0.33f, 0.3f, 0.06f, 0.2f, Window);
+            m.Box(-0.1f, 0.18f, 0.36f, 0.34f, 0.06f, 0.34f, Hex(0x3A474E), Hex(0x3A474E));
+            // fading red cross on the roof
+            m.Box(-0.3f, 1.28f, -0.12f, 0.56f, 0.18f, 0.05f, acc, acc);
+            m.Box(-0.3f, 1.28f, -0.12f, 0.18f, 0.56f, 0.05f, acc, acc);
+            m.Box(-0.1f, 0.42f, 0.52f, 0.66f, 0.3f, 0.06f, Mix(Teal, dust, 0.3f), Teal);
+            if (!cleared) Debris(m, 5, 67, 0.68f, new Color[] { Bone, ConcreteDk, acc });
+        }
+
+        static void PoiGrain(MeshBuilder m, bool cleared, Color dust)
+        {
+            Color silo = Mix(Sand, dust, 0.22f), siloDk = Mix(RoofBrown, dust, 0.25f);
+            m.Cyl(-0.46f, 0f, -0.24f, 0.28f, 0.28f, 1.5f, 10, silo, White);
+            m.Cyl(-0.46f, 0.6f, -0.24f, 0.29f, 0.29f, 0.08f, 10, siloDk, siloDk);
+            m.Cyl(-0.46f, 1.5f, -0.24f, 0.3f, 0f, 0.28f, 10, siloDk, siloDk);
+            m.Cyl(0.02f, 0f, -0.36f, 0.26f, 0.26f, 1.72f, 10, silo, White);
+            m.Cyl(0.02f, 0.7f, -0.36f, 0.27f, 0.27f, 0.08f, 10, siloDk, siloDk);
+            m.Cyl(0.02f, 1.72f, -0.36f, 0.28f, 0f, 0.26f, 10, siloDk, siloDk);
+            m.Cyl(0.46f, 0f, -0.2f, 0.22f, 0.22f, 0.9f, 10, Mix(silo, Rust, 0.25f), Rust);
+            m.Cyl(0.46f, 0.9f, -0.2f, 0.23f, 0f, 0.2f, 10, siloDk, siloDk);
+            // elevator tower + conveyor
+            m.Box(-0.08f, 0f, 0.46f, 0.42f, 0.4f, 0.72f, Mix(_wallWarm, dust, 0.3f), Steel);
+            m.Limb(-0.08f, 0.72f, 0.46f, 0.02f, 1.5f, -0.1f, 0.07f, 0.06f, 5, SteelDk);
+            if (!cleared) Debris(m, 4, 71, 0.64f, new Color[] { Sand, WoodDk, ConcreteDk });
+        }
+
+        static void PoiWaterTower(MeshBuilder m, bool cleared, Color dust)
+        {
+            Color leg = Mix(SteelDk, dust, 0.25f), tank = Mix(CyanDk, dust, 0.3f);
+            for (int i = 0; i < 4; i++)
+            {
+                float su = (i & 1) == 0 ? -1f : 1f, sv = (i & 2) == 0 ? -1f : 1f;
+                m.Limb(su * 0.5f, 0f, sv * 0.5f, su * 0.28f, 0.95f, sv * 0.28f, 0.055f, 0.045f, 4, leg);
+            }
+            m.Box(0f, 0.42f, 0f, 0.86f, 0.07f, 0.07f, leg, leg); m.Box(0f, 0.42f, 0f, 0.07f, 0.86f, 0.07f, leg, leg);
+            m.Cyl(0f, 0.95f, 0f, 0.5f, 0.5f, 0.5f, 12, tank, Mix(tank, White, 0.35f));
+            m.Cyl(0f, 1.0f, 0f, 0.51f, 0.51f, 0.1f, 12, Mix(Bone, dust, 0.2f), Bone);
+            m.Cyl(0f, 1.45f, 0f, 0.54f, 0.12f, 0.26f, 12, Mix(RoofSlate, dust, 0.25f), RoofSlate);
+            m.Limb(0f, 0.1f, 0f, 0f, 0.95f, 0f, 0.07f, 0.07f, 6, leg);
+            m.Limb(0f, 1.71f, 0f, 0f, 1.95f, 0f, 0.025f, 0.025f, 4, leg);
+            if (!cleared) Debris(m, 4, 79, 0.66f, new Color[] { CyanDk, SteelDk, Bone });
+        }
+
+        static void PoiPharmacy(MeshBuilder m, bool cleared, Color dust)
+        {
+            Color wall = Mix(Hex(0xCBD3C2), dust, 0.28f), acc = Mix(GreenDk, dust, 0.25f);
+            m.Box(-0.06f, 0f, -0.1f, 1.16f, 0.84f, 0.66f, wall, wall);
+            m.Box(-0.06f, 0.66f, -0.1f, 1.24f, 0.92f, 0.07f, acc, Mix(acc, White, 0.3f));
+            m.Box(-0.06f, 0.42f, 0.36f, 1.1f, 0.3f, 0.06f, Mix(White, dust, 0.2f), White);
+            m.Box(-0.34f, 0f, 0.33f, 0.36f, 0.06f, 0.36f, Hex(0x2E353A), Hex(0x2E353A));
+            m.Box(0.16f, 0.14f, 0.33f, 0.46f, 0.06f, 0.2f, WindowDim, WindowDim);
+            // green cross sign on the roof
+            m.Box(-0.06f, 0.76f, 0.24f, 0.44f, 0.12f, 0.05f, acc, acc);
+            m.Box(-0.06f, 0.76f, 0.24f, 0.14f, 0.44f, 0.05f, acc, acc);
+            m.Box(0.56f, 0f, 0.52f, 0.3f, 0.26f, 0.24f, Mix(White, dust, 0.25f), Bone);
+            if (!cleared) Debris(m, 4, 83, 0.66f, new Color[] { Bone, ConcreteDk, GreenDk });
+        }
+
+        static void PoiPolice(MeshBuilder m, bool cleared, Color dust)
+        {
+            Color wall = Mix(Steel, dust, 0.3f), acc = Mix(BlueDk, dust, 0.3f), dark = Hex(0x2D3439);
+            m.Box(0f, 0f, -0.1f, 1.24f, 0.9f, 0.74f, wall, wall);
+            m.Box(0f, 0.74f, -0.1f, 1.32f, 0.98f, 0.08f, Mix(ConcreteDk, dust, 0.2f), Concrete);
+            m.Box(0f, 0.52f, -0.1f, 1.3f, 0.96f, 0.1f, acc, Blue);
+            for (int i = 0; i < 4; i++) m.Box(-0.42f + i * 0.28f, 0.2f, 0.35f, 0.12f, 0.06f, 0.26f, dark, dark);   // slit windows
+            m.Box(0f, 0f, 0.36f, 0.3f, 0.06f, 0.4f, dark, dark);
+            // sandbag post + barrier
+            m.Box(-0.64f, 0f, 0.56f, 0.34f, 0.2f, 0.22f, Mix(Khaki, dust, 0.3f), Khaki);
+            m.Box(0.56f, 0f, 0.56f, 0.5f, 0.14f, 0.16f, Mix(Concrete, dust, 0.25f), Concrete);
+            m.Box(0.56f, 0.16f, 0.56f, 0.5f, 0.12f, 0.04f, Red, Red);
+            if (!cleared) Debris(m, 4, 89, 0.66f, new Color[] { SteelDk, ConcreteDk, Khaki });
+        }
+
+        static void PoiApartments(MeshBuilder m, bool cleared, Color dust)
+        {
+            Color wall = Mix(Hex(0xB0A692), dust, 0.3f), wall2 = Mix(Hex(0x9C9483), dust, 0.3f), dark = Hex(0x2F383E);
+            m.Box(0f, 0f, -0.1f, 1.2f, 0.8f, 0.5f, wall, wall);
+            m.Box(0f, 0.5f, -0.1f, 1.14f, 0.76f, 0.46f, wall2, wall2);
+            m.Box(-0.12f, 0.96f, -0.1f, 0.74f, 0.72f, 0.44f, wall, wall);                 // broken top storey (half missing)
+            m.Box(0.3f, 0.96f, -0.1f, 0.4f, 0.7f, 0.12f, ConcreteDk, Rock);               // collapsed corner
+            for (int f = 0; f < 3; f++)
+                for (int i = 0; i < 4; i++)
+                {
+                    bool lit = ((f * 4 + i) % 5) == 1;
+                    m.Box(-0.42f + i * 0.28f, 0.12f + f * 0.46f, 0.31f + (f == 1 ? 0f : 0f), 0.16f, 0.06f, 0.2f, lit ? Window : dark, lit ? Window : dark);
+                }
+            m.Box(0f, 1.38f, -0.14f, 0.7f, 0.6f, 0.05f, ConcreteDk, Concrete);
+            if (!cleared) Debris(m, 6, 97, 0.72f, new Color[] { wall, ConcreteDk, Rock });
+            else m.Box(-0.62f, 0f, 0.6f, 0.24f, 0.24f, 0.2f, Amber, Gold);
+        }
+
+        static void PoiSolar(MeshBuilder m, bool cleared, Color dust)
+        {
+            Color panel = Mix(BlueDk, dust, 0.2f), panelLt = Mix(Blue, dust, 0.15f), frame = SteelDk;
+            for (int r = 0; r < 3; r++)
+            {
+                float v = -0.5f + r * 0.5f;
+                for (int c = 0; c < 2; c++)
+                {
+                    float u = -0.42f + c * 0.84f;
+                    m.Box(u - 0.34f, 0f, v + 0.2f, 0.05f, 0.05f, 0.24f, frame, frame);
+                    m.Box(u + 0.34f, 0f, v - 0.2f, 0.05f, 0.05f, 0.48f, frame, frame);
+                    m.Slope(u - 0.38f, u + 0.38f, v - 0.24f, v + 0.24f, 0.52f, 0.28f, panel, Color.clear);
+                    m.Slope(u - 0.38f, u - 0.02f, v - 0.24f, v + 0.24f, 0.535f, 0.295f, panelLt, Color.clear);
+                }
+            }
+            m.Box(0.66f, 0f, 0.62f, 0.28f, 0.24f, 0.3f, Mix(Steel, dust, 0.25f), Steel);
+            m.Box(0.66f, 0.2f, 0.75f, 0.12f, 0.04f, 0.06f, Green, Green);
+            if (!cleared) Debris(m, 3, 101, 0.66f, new Color[] { SteelDk, BlueDk, ConcreteDk });
+        }
+
+        static void PoiRelay(MeshBuilder m, bool cleared, Color dust)
+        {
+            Color steel = Mix(SteelDk, dust, 0.2f), acc = Mix(Red, dust, 0.25f);
+            float bu = -0.22f, bv = -0.16f, top = 2.15f;
+            for (int i = 0; i < 4; i++)
+            {
+                float su = (i & 1) == 0 ? -0.26f : 0.26f, sv = (i & 2) == 0 ? -0.26f : 0.26f;
+                m.Limb(bu + su, 0f, bv + sv, bu + su * 0.14f, top, bv + sv * 0.14f, 0.04f, 0.025f, 4, steel);
+            }
+            for (int i = 1; i <= 4; i++)
+            {
+                float t = i / 4.4f, hw = 0.26f - 0.223f * t, y = (top) * t;
+                m.Box(bu, y, bv, hw * 2f + 0.05f, 0.04f, 0.04f, steel, steel);
+                m.Box(bu, y, bv, 0.04f, hw * 2f + 0.05f, 0.04f, steel, steel);
+            }
+            m.Box(bu, top, bv, 0.04f, 0.04f, 0.5f, steel);
+            m.Box(bu, top + 0.5f, bv, 0.1f, 0.1f, 0.1f, acc, acc);
+            m.Drum(0.02f, 0.9f, -0.28f, 0.02f, 1.06f, -0.04f, 0.3f, 10, White, Bone);
+            m.Box(0.46f, 0f, 0.42f, 0.62f, 0.5f, 0.46f, Mix(_wallWarm, dust, 0.32f), Steel);
+            m.Box(0.46f, 0.22f, 0.68f, 0.26f, 0.05f, 0.14f, WindowDim, WindowDim);
+            if (!cleared) Debris(m, 4, 103, 0.66f, new Color[] { SteelDk, ConcreteDk, Bone });
+        }
+
+        // ================================================================ KEY SITES (4 kinds x 3 states: 0 derelict, 1 recovered, 2 restored)
+        public static Mesh BuildKeySiteMesh(string kind, int state)
+        {
+            MeshBuilder m = NewLocal();
+            AddKeySite(m, kind, state);
+            string st = state >= 2 ? "_restored" : (state == 1 ? "_recovered" : "_derelict");
+            return m.ToMesh("key_" + (kind ?? "water_node") + st);
+        }
+
+        public static Color KeyFunctionColor(string kind)
+        {
+            switch (kind)
+            {
+                case "water_node": return Cyan;
+                case "power_node": return Amber;
+                case "civic_node": return Green;
+                case "comms_node": return Blue;
+                default: return Cyan;
+            }
+        }
+
+        /// <summary>Restored key-node light column + base glow disc (function colour).</summary>
+        static void LightColumn(MeshBuilder m, float u, float v, float h, Color col, bool tall)
+        {
+            m.Cyl(u, 0.09f, v, 0.46f, 0.4f, 0.05f, 12, col, Mul(col, 1.12f));
+            if (tall)
+            {
+                m.Box(u, 0.14f, v, 0.2f, 0.2f, h, col, Mul(col, 1.15f));
+                m.Box(u, 0.14f + h, v, 0.34f, 0.34f, 0.12f, Mul(col, 1.15f), Mul(col, 1.15f));
+            }
+            else
+            {
+                Beacon(m, u, 0.14f, v, col, 0.34f);
+            }
+        }
+
+        static void AddKeySite(MeshBuilder m, string kind, int state)
+        {
+            int st = state < 0 ? 0 : (state > 2 ? 2 : state);
+            Color dust = Hex(0x6F685C);
+            float dMix = st == 0 ? 0.42f : (st == 1 ? 0.12f : 0.0f);
+            float dim = st == 0 ? 0.82f : 1.0f;
+            Color fn = KeyFunctionColor(kind);
+            // pad
+            m.Box(0f, 0f, 0f, 1.9f, 1.9f, 0.08f, Mix(ConcreteDk, dust, dMix * 0.6f), Mix(Concrete, dust, dMix));
+            if (st == 2) m.Box(0f, 0.08f, 0f, 1.94f, 1.94f, 0.03f, fn, Mul(fn, 1.1f));
+            switch (kind)
+            {
+                case "power_node": KeyPower(m, st, dMix, dim, fn, dust); break;
+                case "civic_node": KeyCivic(m, st, dMix, dim, fn, dust); break;
+                case "comms_node": KeyComms(m, st, dMix, dim, fn, dust); break;
+                default: KeyWater(m, st, dMix, dim, fn, dust); break;
+            }
+        }
+
+        static Color Tint(Color c, float dMix, float dim, Color dust)
+        {
+            Color x = dMix > 0f ? Mix(c, dust, dMix) : c;
+            return dim < 1f ? Mul(x, dim) : x;
+        }
+
+        static void KeyWater(MeshBuilder m, int st, float dMix, float dim, Color fn, Color dust)
+        {
+            // clarifier tanks (open basins with rims + bridge), pump house, pipes
+            Color rim = Tint(White, dMix, dim, dust), shell = Tint(Bone, dMix, dim, dust), water = st >= 2 ? fn : Tint(CyanDk, dMix + (st == 0 ? 0.2f : 0f), dim, dust);
+            float[] tu = new float[] { -0.42f, 0.44f }, tv = new float[] { -0.28f, 0.12f };
+            for (int i = 0; i < 2; i++)
+            {
+                float u = tu[i], v = tv[i];
+                m.Cyl(u, 0.08f, v, 0.44f, 0.44f, 0.42f, 12, shell, White);
+                m.Cyl(u, 0.5f, v, 0.47f, 0.47f, 0.07f, 12, rim, rim);
+                m.Cyl(u, 0.2f, v, 0.38f, 0.38f, 0.16f, 12, water, water);
+                m.Box(u, 0.5f, v, 0.9f, 0.1f, 0.05f, Tint(Steel, dMix, dim, dust), rim);     // walkway bridge
+                m.Cyl(u, 0.57f, v, 0.1f, 0.08f, 0.1f, 8, Tint(SteelDk, dMix, dim, dust), Steel);
+            }
+            // pump house
+            m.Box(-0.46f, 0.08f, 0.56f, 0.66f, 0.48f, 0.56f, Tint(WallWarm, dMix, dim, dust), Tint(WallWarm, dMix, dim, dust));
+            m.Box(-0.46f, 0.64f, 0.56f, 0.72f, 0.54f, 0.08f, Tint(st >= 1 ? CyanDk : RoofSlate, dMix, dim, dust), Tint(fn, dMix, dim, dust));
+            m.Box(-0.46f, 0.3f, 0.81f, 0.24f, 0.05f, 0.16f, st >= 1 ? Window : WindowDim, st >= 1 ? Window : WindowDim);
+            // pipes + valve tower
+            m.Limb(0.02f, 0.26f, 0.2f, 0.44f, 0.26f, 0.24f, 0.08f, 0.08f, 6, Tint(CyanDk, dMix, dim, dust));
+            m.Limb(0.02f, 0.26f, 0.2f, -0.2f, 0.26f, 0.42f, 0.08f, 0.08f, 6, Tint(CyanDk, dMix, dim, dust));
+            m.Cyl(0.74f, 0.08f, -0.56f, 0.12f, 0.1f, 0.7f, 8, Tint(Steel, dMix, dim, dust), fn);
+            if (st == 0) Debris(m, 5, 131, 0.74f, new Color[] { dust, ConcreteDk, Rust });
+            if (st == 1) LightColumn(m, 0.72f, 0.66f, 0.4f, fn, false);
+            if (st == 2) LightColumn(m, 0.72f, 0.66f, 1.7f, fn, true);
+        }
+
+        static void KeyPower(MeshBuilder m, int st, float dMix, float dim, Color fn, Color dust)
+        {
+            Color steel = Tint(SteelDk, dMix, dim, dust), body = Tint(Steel, dMix, dim, dust);
+            // control cabin
+            m.Box(-0.52f, 0.08f, 0.48f, 0.62f, 0.52f, 0.62f, Tint(WallCool, dMix, dim, dust), Tint(WallCool, dMix, dim, dust));
+            m.Box(-0.52f, 0.7f, 0.48f, 0.68f, 0.58f, 0.07f, Tint(SteelDk, dMix, dim, dust), Tint(st >= 1 ? fn : Steel, dMix, dim, dust));
+            m.Box(-0.52f, 0.3f, 0.75f, 0.26f, 0.05f, 0.16f, st >= 1 ? Window : WindowDim, st >= 1 ? Window : WindowDim);
+            // transformer yard (3 units with finned sides + insulator bushings)
+            float[] pu = new float[] { 0.34f, 0.66f, 0.04f }, pv = new float[] { -0.36f, 0.16f, -0.52f };
+            for (int i = 0; i < 3; i++)
+            {
+                float u = pu[i], v = pv[i];
+                m.Box(u, 0.08f, v, 0.3f, 0.44f, 0.46f, body, Tint(SteelDk, dMix, dim, dust));
+                m.Box(u - 0.19f, 0.14f, v, 0.06f, 0.34f, 0.34f, steel, steel);
+                m.Box(u + 0.19f, 0.14f, v, 0.06f, 0.34f, 0.34f, steel, steel);
+                for (int k = 0; k < 3; k++)
+                    m.Cyl(u - 0.1f + k * 0.1f, 0.54f, v, 0.035f, 0.05f, 0.2f, 6, st >= 2 ? fn : Tint(Bone, dMix, dim, dust), st >= 2 ? Mul(fn, 1.15f) : Bone);
+            }
+            // lattice gantry + wires
+            m.Limb(0.28f, 0.08f, -0.66f, 0.36f, 1.3f, -0.5f, 0.04f, 0.035f, 4, steel);
+            m.Limb(0.8f, 0.08f, -0.62f, 0.72f, 1.3f, -0.5f, 0.04f, 0.035f, 4, steel);
+            m.Box(0.54f, 1.28f, -0.5f, 0.56f, 0.06f, 0.06f, steel, steel);
+            m.Limb(-0.5f, 0.76f, 0.4f, -0.36f, 0.58f, 0.0f, 0.02f, 0.02f, 4, steel);
+            m.Limb(-0.36f, 0.58f, 0.0f, 0.32f, 0.6f, -0.36f, 0.02f, 0.02f, 4, steel);
+            m.Box(0.54f, 1.34f, -0.5f, 0.12f, 0.12f, 0.1f, st >= 1 ? fn : Red, st >= 1 ? fn : Red);
+            if (st == 0) Debris(m, 5, 137, 0.74f, new Color[] { dust, Rust, SteelDk });
+            if (st == 1) LightColumn(m, -0.5f, 0.72f, 0.4f, fn, false);
+            if (st == 2) LightColumn(m, -0.5f, 0.72f, 1.7f, fn, true);
+        }
+
+        static void KeyCivic(MeshBuilder m, int st, float dMix, float dim, Color fn, Color dust)
+        {
+            Color wall = Tint(Sand, dMix, dim, dust), trim = Tint(Teal, dMix, dim, dust), gold = Tint(Gold, dMix, dim, dust), col = Tint(White, dMix, dim, dust);
+            // civic hall with portico + pediment
+            m.Box(0f, 0.08f, 0.12f, 1.42f, 0.84f, 0.6f, wall, wall);
+            m.Box(0f, 0.68f, 0.1f, 1.48f, 0.9f, 0.08f, st >= 2 ? gold : Tint(ConcreteDk, dMix, dim, dust), st >= 2 ? gold : Concrete);
+            m.Gable(0f, 0.76f, 0.1f, 1.54f, 0.96f, 0.36f, st >= 2 ? gold : Tint(RoofSlate, dMix, dim, dust), trim, true);
+            for (int i = 0; i < 5; i++) m.Cyl(-0.56f + i * 0.28f, 0.08f, 0.62f, 0.06f, 0.055f, 0.6f, 6, col, col);
+            m.Box(0f, 0.68f, 0.62f, 1.3f, 0.24f, 0.08f, col, col);
+            m.Box(0f, 0.08f, 0.56f, 0.34f, 0.08f, 0.52f, Hex(0x3B4448), Hex(0x3B4448));          // doorway
+            WinRow(m, -0.44f, 0.3f, 4, 0.26f, 0.55f, 0.16f, 0.24f, st >= 1 ? Window : WindowDim);
+            // clock tower at rear-left
+            m.Box(-0.5f, 0.08f, -0.62f, 0.44f, 0.44f, 1.3f, wall, wall);
+            m.Box(-0.5f, 1.38f, -0.62f, 0.5f, 0.5f, 0.08f, trim, trim);
+            m.Cone(-0.5f, 1.46f, -0.62f, 0.36f, 0.5f, 4, trim, 0.785398f);
+            m.Drum(-0.5f, 1.02f, -0.39f, -0.5f, 1.02f, -0.34f, 0.15f, 10, col, Hex(0x2E353A));
+            m.Box(-0.5f, 1.02f, -0.33f, 0.03f, 0.03f, 0.1f, Hex(0x2E353A), Hex(0x2E353A));
+            m.Box(-0.5f, 1.86f, -0.62f, 0.05f, 0.05f, 0.4f, SteelDk);
+            Color flagCol = st >= 2 ? fn : (st == 1 ? trim : Mix(White, dust, 0.55f));
+            Flag(m, 0.62f, 0.08f, 0.66f, 1.5f, flagCol);
+            if (st == 0) Debris(m, 5, 149, 0.74f, new Color[] { dust, Rust, ConcreteDk });
+            if (st == 1) LightColumn(m, 0.66f, -0.62f, 0.4f, fn, false);
+            if (st == 2) { LightColumn(m, 0.66f, -0.62f, 1.7f, fn, true); m.Cyl(-0.5f, 1.86f, -0.62f, 0.09f, 0.07f, 0.1f, 8, fn, fn); }
+        }
+
+        static void KeyComms(MeshBuilder m, int st, float dMix, float dim, Color fn, Color dust)
+        {
+            Color steel = Tint(SteelDk, dMix, dim, dust), shelter = Tint(WallCool, dMix, dim, dust), dish = Tint(White, dMix, dim, dust);
+            // shelter
+            m.Box(0.42f, 0.08f, 0.46f, 0.72f, 0.56f, 0.56f, shelter, shelter);
+            m.Box(0.42f, 0.64f, 0.46f, 0.78f, 0.62f, 0.08f, steel, st >= 1 ? fn : steel);
+            m.Box(0.42f, 0.3f, 0.75f, 0.28f, 0.05f, 0.16f, st >= 1 ? Window : WindowDim, st >= 1 ? Window : WindowDim);
+            // tall lattice relay tower
+            float bu = -0.26f, bv = -0.2f, top = 2.4f;
+            for (int i = 0; i < 4; i++)
+            {
+                float su = (i & 1) == 0 ? -0.3f : 0.3f, sv = (i & 2) == 0 ? -0.3f : 0.3f;
+                m.Limb(bu + su, 0.08f, bv + sv, bu + su * 0.14f, top, bv + sv * 0.14f, 0.05f, 0.03f, 4, steel);
+            }
+            for (int i = 1; i <= 4; i++)
+            {
+                float t = i / 4.4f, hw = 0.3f - 0.258f * t, y = 0.08f + (top - 0.08f) * t;
+                m.Box(bu, y, bv, hw * 2f + 0.06f, 0.05f, 0.05f, steel, steel);
+                m.Box(bu, y, bv, 0.05f, hw * 2f + 0.06f, 0.05f, steel, steel);
+                if (i < 4) m.Limb(bu - hw, y, bv + hw, bu + hw * 0.84f, y + 0.42f, bv + hw * 0.84f, 0.025f, 0.025f, 4, steel);
+            }
+            m.Box(bu, top, bv, 0.05f, 0.05f, 0.5f, steel);
+            m.Box(bu, top + 0.5f, bv, 0.12f, 0.12f, 0.12f, st >= 1 ? fn : Red, st >= 1 ? fn : Red);
+            // dishes
+            m.Drum(-0.34f, 0.86f, -0.5f, -0.34f, 1.06f, -0.18f, 0.36f, 10, dish, Bone);
+            m.Limb(-0.34f, 0.96f, -0.34f, -0.34f, 1.2f, 0.0f, 0.025f, 0.025f, 4, steel);
+            m.Drum(0.02f, 0.6f, -0.5f, 0.02f, 0.72f, -0.3f, 0.22f, 8, dish, Bone);
+            m.Box(0.74f, 0.08f, -0.56f, 0.26f, 0.34f, 0.4f, steel, Steel);
+            if (st == 0) Debris(m, 5, 151, 0.74f, new Color[] { dust, Rust, SteelDk });
+            if (st == 1) LightColumn(m, -0.72f, 0.66f, 0.4f, fn, false);
+            if (st == 2) LightColumn(m, -0.72f, 0.66f, 1.7f, fn, true);
+        }
+
+        // ================================================================ CACHE STACK + OVERLAY MESHES
+        public static Mesh BuildCacheMesh()
+        {
+            MeshBuilder m = NewLocal();
+            AddCache(m);
+            return m.ToMesh("fx_cache");
+        }
+
+        public static void AddCache(MeshBuilder m)
+        {
+            m.Box(0f, 0.02f, 0f, 0.5f, 0.42f, 0.2f, Amber, Gold);
+            m.Box(0f, 0.06f, 0f, 0.52f, 0.08f, 0.07f, Hex(0x8A5A22), Hex(0x8A5A22));
+            m.BoxR(0.04f, 0.22f, -0.02f, 0.36f, 0.32f, 0.18f, 0.35f, Hex(0xE7A63E), Amber, Hex(0xE7A63E));
+            m.Box(0.04f, 0.26f, -0.02f, 0.38f, 0.07f, 0.06f, Hex(0x8A5A22), Hex(0x8A5A22));
+            m.Box(-0.26f, 0.02f, 0.18f, 0.24f, 0.22f, 0.16f, Hex(0xD99A3A), Amber);
+            m.Box(0.24f, 0.02f, 0.16f, 0.2f, 0.2f, 0.14f, Gold, Hex(0xF7D27A));
+        }
+
+        /// <summary>Square footprint outline ring (y = 0.07) for building/site selection: half = half extent.</summary>
+        public static Mesh BuildRingMesh(float half, float thickness, Color col)
+        {
+            MeshBuilder m = NewLocal();
+            float y = 0.07f, t = thickness;
+            m.Box(0f, y, half, half * 2f + t, t, 0.03f, col, col);
+            m.Box(0f, y, -half, half * 2f + t, t, 0.03f, col, col);
+            m.Box(half, y, 0f, t, half * 2f + t, 0.03f, col, col);
+            m.Box(-half, y, 0f, t, half * 2f + t, 0.03f, col, col);
+            return m.ToMesh("fx_select_ring");
+        }
+
+        /// <summary>Circular selection ring (y = 0.07) for units: radius ~0.42.</summary>
+        public static Mesh BuildCircleRingMesh(float radius, float thickness, Color col)
+        {
+            MeshBuilder m = NewLocal();
+            int seg = 20;
+            float y = 0.065f;
+            for (int i = 0; i < seg; i++)
+            {
+                float a0 = (float)(MeshBuilder.TAU * i / seg), a1 = (float)(MeshBuilder.TAU * (i + 1) / seg);
+                float c0 = (float)Math.Cos(a0), s0 = (float)Math.Sin(a0), c1 = (float)Math.Cos(a1), s1 = (float)Math.Sin(a1);
+                Vector3 a = m.P(c0 * (radius - thickness), y, s0 * (radius - thickness));
+                Vector3 b = m.P(c0 * (radius + thickness), y, s0 * (radius + thickness));
+                Vector3 c = m.P(c1 * (radius + thickness), y, s1 * (radius + thickness));
+                Vector3 d = m.P(c1 * (radius - thickness), y, s1 * (radius - thickness));
+                m.QuadN(a, b, c, d, Vector3.up, col);
+            }
+            return m.ToMesh("fx_select_ring_c");
+        }
+
+        /// <summary>World-space HP bar: dark back + coloured fill quad facing local +v at height yBottom (mounted on the entity root).</summary>
+        public static void AddHpBar(MeshBuilder m, float yBottom, float frac, float width, Color fill)
+        {
+            if (frac < 0f) frac = 0f; else if (frac > 1f) frac = 1f;
+            Vector3 n = m.D(0f, 0.35f, 1f);
+            float h = 0.11f, hw = width * 0.5f, pad = 0.025f, y = yBottom;
+            Vector3 a = m.P(-hw - pad, y - pad, 0.02f), b = m.P(hw + pad, y - pad, 0.02f), c = m.P(hw + pad, y + h + pad, 0.02f), d = m.P(-hw - pad, y + h + pad, 0.02f);
+            m.QuadN(a, b, c, d, n, Hex(0x11160F));
+            if (frac > 0.001f)
+            {
+                float fw = hw * frac;
+                Vector3 e = m.P(-hw, y, 0.05f), f = m.P(-hw + fw * 2f, y, 0.05f), g = m.P(-hw + fw * 2f, y + h, 0.05f), hh = m.P(-hw, y + h, 0.05f);
+                m.QuadN(e, f, g, hh, n, fill);
+            }
+        }
+
+        // ================================================================ TREES, PROPS, MASSING, GATES (batched world detail mesh)
+        public static void AddTree(MeshBuilder mb, int kind, float tileX, float tileY, float baseY, float scale, float rnd01)
+        {
+            float rot = rnd01 * 6.2831853f;
+            float s = scale * 1.25f;
+            mb.Set(tileX, tileY, baseY - 0.04f, rot, s);
+            switch (kind)
+            {
+                case 0: // conifer
+                    mb.Cyl(0f, 0f, 0f, 0.085f, 0.06f, 0.42f, 5, Trunk, Trunk);
+                    mb.Cone(0f, 0.26f, 0f, 0.46f, 0.62f, 6, PineA);
+                    mb.Cone(0f, 0.62f, 0f, 0.35f, 0.56f, 6, PineB);
+                    mb.Cone(0f, 0.96f, 0f, 0.23f, 0.48f, 6, PineC);
+                    break;
+                case 2: // palm
+                    mb.Limb(0f, 0f, 0f, 0.06f, 0.38f, 0.02f, 0.085f, 0.07f, 5, Hex(0x7A6348));
+                    mb.Limb(0.06f, 0.38f, 0.02f, 0.18f, 0.76f, 0.06f, 0.07f, 0.055f, 5, Hex(0x8A7252));
+                    mb.Limb(0.18f, 0.76f, 0.06f, 0.28f, 1.02f, 0.1f, 0.055f, 0.05f, 5, Hex(0x947C5A));
+                    for (int i = 0; i < 7; i++)
+                    {
+                        float a = i * 0.8976f;
+                        float dx = (float)Math.Cos(a), dz = (float)Math.Sin(a);
+                        float pu = 0.28f + dx * 0.42f, pv = 0.1f + dz * 0.42f, pu2 = 0.28f + dx * 0.74f, pv2 = 0.1f + dz * 0.74f;
+                        Color fc = (i & 1) == 0 ? PalmA : PalmB;
+                        mb.Limb(0.28f, 1.02f, 0.1f, pu, 1.12f, pv, 0.06f, 0.11f, 4, fc);
+                        mb.Limb(pu, 1.12f, pv, pu2, 0.88f, pv2, 0.11f, 0.02f, 4, fc);
+                    }
+                    break;
+                case 3: // dead
+                    mb.Cyl(0f, 0f, 0f, 0.085f, 0.06f, 0.62f, 5, DeadA, DeadB);
+                    mb.Limb(0f, 0.5f, 0f, 0.3f, 0.86f, 0.06f, 0.045f, 0.03f, 4, DeadB);
+                    mb.Limb(0.16f, 0.66f, 0.03f, 0.36f, 0.72f, 0.2f, 0.028f, 0.02f, 4, DeadA);
+                    mb.Limb(0.02f, 0.42f, 0f, -0.26f, 0.74f, -0.08f, 0.04f, 0.025f, 4, DeadB);
+                    break;
+                default: // broadleaf
+                    mb.Cyl(0f, 0f, 0f, 0.09f, 0.07f, 0.56f, 5, Trunk, Trunk);
+                    mb.Limb(0f, 0.42f, 0f, 0.2f, 0.66f, 0.08f, 0.05f, 0.035f, 4, Trunk);
+                    mb.Blob(0f, 0.92f, 0f, 0.44f, LeafA, LeafB, 6);
+                    mb.Blob(0.24f, 0.76f, 0.12f, 0.31f, LeafB, LeafC, 6);
+                    mb.Blob(-0.22f, 0.78f, -0.1f, 0.3f, LeafA, LeafB, 6);
+                    mb.Blob(-0.04f, 1.16f, -0.04f, 0.26f, LeafB, LeafC, 6);
+                    break;
+            }
+        }
+
+        public static void AddProp(MeshBuilder mb, int kind, float tileX, float tileY, float baseY, float rot, float rnd01)
+        {
+            mb.Set(tileX, tileY, baseY - 0.03f, rot, 1f);
+            Color rust = Hex(0x8C5A3C), dark = SteelDk, grn = Hex(0x4E7A5A);
+            switch (kind)
+            {
+                case 0: // lamp post
+                    mb.Cyl(0f, 0f, 0f, 0.05f, 0.035f, 0.62f, 5, dark, dark);
+                    mb.Box(0.09f, 0.6f, 0f, 0.22f, 0.05f, 0.045f, dark, dark);
+                    mb.Box(0.19f, 0.56f, 0f, 0.1f, 0.1f, 0.05f, Window, Window);
+                    mb.Cyl(0f, 0f, 0f, 0.09f, 0.06f, 0.06f, 6, ConcreteDk, ConcreteDk);
+                    break;
+                case 1: // barrier
+                    mb.Box(0f, 0f, 0f, 0.56f, 0.16f, 0.16f, Concrete, Hex(0xD9D4C4));
+                    mb.Box(0f, 0.16f, 0f, 0.56f, 0.13f, 0.05f, Red, Red);
+                    break;
+                case 2: // wreck car
+                    WreckCar(mb, 0f, 0f, 0f, rnd01 > 0.5f ? rust : Hex(0x5A6470));
+                    break;
+                case 3: // shipping container
+                    Color cc = rnd01 < 0.34f ? TealDk : (rnd01 < 0.67f ? rust : OrangeDk);
+                    mb.Box(0f, 0f, 0f, 0.86f, 0.38f, 0.36f, cc, Mul(cc, 1.18f));
+                    mb.Box(0f, 0.04f, 0f, 0.88f, 0.4f, 0.05f, Mul(cc, 0.8f), Mul(cc, 0.8f));
+                    mb.Box(0f, 0.31f, 0f, 0.88f, 0.4f, 0.05f, Mul(cc, 0.8f), Mul(cc, 0.8f));
+                    break;
+                case 4: // rubble
+                    mb.BoxR(0f, 0f, 0f, 0.34f, 0.28f, 0.18f, 0.3f, ConcreteDk, Concrete, ConcreteDk);
+                    mb.BoxR(0.22f, 0f, 0.12f, 0.24f, 0.2f, 0.14f, 1.1f, Rock, Concrete, Rock);
+                    mb.BoxR(-0.2f, 0f, -0.14f, 0.22f, 0.2f, 0.12f, 2.0f, Concrete, ConcreteDk, Concrete);
+                    mb.Limb(-0.1f, 0.04f, 0.1f, 0.3f, 0.2f, -0.14f, 0.025f, 0.025f, 4, dark);
+                    break;
+                case 5: // crate stack
+                    mb.Box(-0.14f, 0f, 0f, 0.3f, 0.3f, 0.24f, Wood, WoodDk);
+                    mb.Box(0.17f, 0f, 0.04f, 0.26f, 0.26f, 0.2f, Amber, Gold);
+                    mb.Box(-0.02f, 0.22f, -0.02f, 0.24f, 0.24f, 0.18f, WoodDk, Wood);
+                    break;
+                case 6: // antenna mast
+                    mb.Cyl(0f, 0f, 0f, 0.045f, 0.03f, 1.1f, 5, dark, dark);
+                    mb.Box(0f, 0.86f, 0f, 0.44f, 0.035f, 0.035f, dark, dark);
+                    mb.Box(0f, 0.7f, 0f, 0.3f, 0.035f, 0.035f, dark, dark);
+                    mb.Box(0f, 1.1f, 0f, 0.08f, 0.08f, 0.07f, Red, Red);
+                    mb.Box(0.08f, 0f, 0.06f, 0.22f, 0.18f, 0.2f, Steel, Steel);
+                    break;
+                case 7: // water tank
+                    mb.Box(-0.18f, 0f, -0.14f, 0.06f, 0.06f, 0.34f, dark); mb.Box(0.18f, 0f, -0.14f, 0.06f, 0.06f, 0.34f, dark);
+                    mb.Box(-0.18f, 0f, 0.14f, 0.06f, 0.06f, 0.34f, dark); mb.Box(0.18f, 0f, 0.14f, 0.06f, 0.06f, 0.34f, dark);
+                    mb.Cyl(0f, 0.34f, 0f, 0.34f, 0.34f, 0.42f, 10, grn, CyanDk);
+                    mb.Cyl(0f, 0.42f, 0f, 0.35f, 0.35f, 0.06f, 10, Bone, Bone);
+                    break;
+                case 8: // generator
+                    mb.Box(0f, 0f, 0f, 0.46f, 0.32f, 0.3f, Steel, SteelDk);
+                    mb.Box(0f, 0.08f, 0.17f, 0.3f, 0.03f, 0.14f, Orange, Amber);
+                    mb.Cyl(0.16f, 0.3f, -0.1f, 0.045f, 0.04f, 0.16f, 6, dark, dark);
+                    mb.Box(-0.2f, 0f, 0f, 0.08f, 0.34f, 0.06f, dark, dark);
+                    break;
+                default: // flag pole
+                    mb.Cyl(0f, 0f, 0f, 0.035f, 0.03f, 1.15f, 5, Bone, Bone);
+                    mb.Box(0.2f, 0.88f, 0f, 0.42f, 0.035f, 0.26f, rnd01 < 0.5f ? Teal : Amber, Mul(rnd01 < 0.5f ? Teal : Amber, 1.12f));
+                    break;
+            }
+        }
+
+        /// <summary>Background urban massing block from WorldData.Massing (Kind 0 house, 1 midrise, 2 shed, 3 civic).</summary>
+        public static void AddMassing(MeshBuilder mb, float centreX, float centreY, float baseY, float w, float d, float h, float rotRad, int kind, float rnd01, int biomeIndex)
+        {
+            mb.Set(centreX, centreY, baseY - 0.05f, rotRad, 1f);
+            Color brick, roof;
+            switch (biomeIndex)
+            {
+                case 0: brick = Hex(0x9C8670); roof = Hex(0x5C4A44); break;      // cold temperate
+                case 1: brick = Hex(0xB59B78); roof = Hex(0x8E4E36); break;      // temperate
+                case 2: brick = Hex(0xC4A57A); roof = Hex(0x9C7E58); break;      // arid
+                default: brick = Hex(0xB89A72); roof = Hex(0x8A5438); break;     // tropical
+            }
+            Color wall = Mul(brick, 0.9f + rnd01 * 0.22f);
+            Color roofC = rnd01 > 0.55f ? Hex(0x4E5A64) : roof;
+            float hw = w * 0.5f, hd = d * 0.5f;
+            if (kind == 0)
+            {
+                mb.Box(0f, 0.05f, 0f, w, d, h, wall, wall);
+                mb.Gable(0f, 0.05f + h, 0f, w + 0.12f, d + 0.16f, Mathf.Min(0.62f, h * 0.5f), roofC, Mul(wall, 0.86f), w >= d);
+                mb.Box(0f, 0.14f, hd + 0.01f, 0.22f, 0.05f, 0.2f, Hex(0x39444A), Hex(0x39444A));
+            }
+            else if (kind == 1)
+            {
+                mb.Box(0f, 0.05f, 0f, w, d, h, wall, wall);
+                mb.Box(0f, 0.05f + h, 0f, w + 0.1f, d + 0.1f, 0.1f, Mul(wall, 0.8f), roofC);
+                int fl = Mathf.Max(2, (int)(h / 0.5f));
+                for (int f = 0; f < fl; f++)
+                {
+                    float y = 0.24f + f * (h / fl);
+                    mb.Box(0f, y, hd + 0.004f, w * 0.78f, 0.05f, 0.15f, ((f + (int)(rnd01 * 9)) % 4) == 0 ? Window : Hex(0x46545C), Hex(0x46545C));
+                }
+                mb.Box(0f, 0.05f + h + 0.1f, 0f, 0.36f, 0.3f, 0.16f, Mul(roofC, 0.9f), Mul(roofC, 1.1f));
+            }
+            else if (kind == 2)
+            {
+                mb.Box(0f, 0.05f, 0f, w, d, h, Mul(wall, 0.86f), roofC);
+                mb.Box(0f, 0.05f, hd + 0.004f, w * 0.5f, 0.05f, h * 0.7f, Hex(0x353F45), Hex(0x353F45));
+                mb.Box(0f, 0.05f + h, 0f, w * 0.4f, d * 0.4f, 0.1f, roofC, Mul(roofC, 1.15f));
+            }
+            else
+            {
+                mb.Box(0f, 0.05f, 0f, w, d, h * 0.72f, Mul(wall, 1.06f), Mul(wall, 1.06f));
+                mb.Gable(0f, 0.05f + h * 0.72f, 0f, w + 0.14f, d + 0.16f, h * 0.34f, roofC, Mul(wall, 0.88f), w >= d);
+                mb.Box(-w * 0.3f, 0.05f, -d * 0.22f, w * 0.2f, d * 0.2f, h * 0.95f, Mul(wall, 0.94f), roofC);
+                mb.Box(0f, 0.1f, hd + 0.01f, 0.28f, 0.06f, 0.34f, Hex(0x3A4448), Hex(0x3A4448));
+            }
+        }
+
+        /// <summary>Gate marker: two striped posts + inward chevron on the ground at a gate tile (N/E/S/W inward direction = gateIndex 0..3).</summary>
+        public static void AddGate(MeshBuilder mb, int gateIndex, float tileX, float tileY, float baseY)
+        {
+            // chevron points inward: gate N(0) inward = south (+v tile), E(1) = west, S(2) = north, W(3) = east
+            float rot = gateIndex == 0 ? 180f : (gateIndex == 1 ? 90f : (gateIndex == 2 ? 0f : 270f));
+            mb.Set(tileX, tileY, baseY, rot * 0.0174533f, 1f);
+            Color post = Hex(0xE8E2D0), band = Hex(0xE5604A);
+            mb.Box(-0.95f, 0f, -0.6f, 0.14f, 0.14f, 0.5f, post, post);
+            mb.Box(-0.95f, 0.32f, -0.6f, 0.16f, 0.16f, 0.1f, band, band);
+            mb.Box(0.95f, 0f, -0.6f, 0.14f, 0.14f, 0.5f, post, post);
+            mb.Box(0.95f, 0.32f, -0.6f, 0.16f, 0.16f, 0.1f, band, band);
+            mb.Box(0f, 0.42f, -0.6f, 2.04f, 0.1f, 0.1f, band, band);
+            // ground chevron (flat triangles, oriented up)
+            float y = 0.09f;
+            Color c = Hex(0xF2B84B);
+            Vector3 below = mb.P(0f, -1f, 0.5f);
+            Vector3 a = mb.P(-0.58f, y, 0.2f), b = mb.P(0f, y, 0.98f), d = mb.P(0.58f, y, 0.2f);
+            Vector3 e = mb.P(-0.58f, y, -0.06f), f = mb.P(0f, y, 0.72f), g = mb.P(0.58f, y, -0.06f);
+            mb.RawTri(a, b, d, below, c);
+            mb.RawTri(e, f, g, below, c);
+        }
+    }
+}

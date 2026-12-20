@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Recovery Tide: Logistics Command — play in your browser</title>
+  <meta name="description" content="Recovery Tide: Logistics Command — a deterministic 3D isometric recovery-logistics RTS. Rebuild water, power and civil order across 135 zones while the Vorland Directorate pushes back.">
+  <style>
+    :root { --bg:#0a0f0e; --panel:#111814; --amber:#f2b84b; --cyan:#5fc6d6; --green:#7cd98e; --text:#ede6d2; --muted:#8a9a92; }
+    * { box-sizing: border-box; }
+    html, body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:var(--bg); color:var(--text);
+      font-family: "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+    #unity-container { position:fixed; inset:0; width:100%; height:100%; background:radial-gradient(1200px 700px at 30% 30%, #14221f 0%, #0a0f0e 70%); }
+    #unity-canvas { width:100%; height:100%; display:block; outline:none; background:#0a0f0e; }
+    #unity-loading-container { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; pointer-events:none;
+      background:radial-gradient(1000px 620px at 28% 32%, rgba(30,58,52,.85) 0%, rgba(8,13,12,.96) 72%); transition:opacity .45s ease; z-index:5; }
+    .load-card { width:min(720px, 88vw); padding:34px 38px 30px; border:1px solid rgba(242,184,75,.55); border-top:3px solid var(--amber);
+      background:rgba(13,20,17,.92); box-shadow:0 24px 70px rgba(0,0,0,.55); }
+    .kicker { font-size:11px; letter-spacing:.16em; color:var(--amber); font-weight:700; text-transform:uppercase; }
+    h1 { margin:10px 0 0; font-size:clamp(34px, 6vw, 64px); line-height:.95; letter-spacing:.01em; font-weight:900; }
+    h2 { margin:8px 0 0; font-size:clamp(16px, 2.4vw, 25px); letter-spacing:.14em; color:var(--cyan); font-weight:800; }
+    .tag { margin:14px 0 0; color:#d9cfb4; font-size:14px; line-height:1.45; max-width:56ch; }
+    .bar { margin-top:22px; height:10px; background:#1d2823; border:1px solid #33443c; }
+    .bar > div { height:100%; width:0%; background:linear-gradient(90deg, var(--cyan), var(--green)); transition:width .15s linear; }
+    .status { margin-top:10px; font-size:12px; color:var(--muted); letter-spacing:.08em; text-transform:uppercase; }
+    .chips { margin-top:16px; display:flex; flex-wrap:wrap; gap:6px; }
+    .chip { font-size:10px; font-weight:700; letter-spacing:.1em; padding:4px 8px; border:1px solid #3d4f47; color:#c9d6cf; }
+    .foot { margin-top:14px; font-size:11px; color:var(--muted); line-height:1.5; }
+    #unity-warning { position:absolute; top:10px; left:50%; transform:translateX(-50%); z-index:20; max-width:92vw; }
+    #unity-warning div { padding:8px 12px; margin-bottom:6px; font-size:13px; border-radius:2px; color:#0a0f0e; }
+    #hud-hint { position:absolute; right:12px; bottom:10px; z-index:6; font-size:11px; letter-spacing:.06em; color:rgba(237,230,210,.62);
+      background:rgba(8,13,12,.55); padding:5px 9px; border:1px solid rgba(255,255,255,.08); pointer-events:none; }
+    #fs-btn { position:absolute; right:12px; top:10px; z-index:6; display:none; background:rgba(8,13,12,.6); color:var(--text);
+      border:1px solid rgba(242,184,75,.5); font-size:11px; letter-spacing:.08em; padding:6px 10px; cursor:pointer; }
+    #fs-btn:hover { background:rgba(242,184,75,.18); }
+    .hidden { opacity:0; }
+    #err { display:none; margin-top:12px; padding:10px; background:#5a1c18; border:1px solid #e5604a; color:#fff; font-size:13px; }
+  </style>
+</head>
+<body>
+  <div id="unity-container">
+    <canvas id="unity-canvas" tabindex="-1"></canvas>
+    <div id="unity-loading-container">
+      <div class="load-card">
+        <div class="kicker">Starfield Labs · Ultimate AI Game Hackathon 2026–27 · Original work</div>
+        <h1>RECOVERY TIDE</h1>
+        <h2>LOGISTICS COMMAND</h2>
+        <p class="tag">The tide is going out. Rebuild water, power and civil order across 135 zones while the Vorland Directorate pushes back — with an in-game AI XO advising and playing alongside you.</p>
+        <div class="bar"><div id="progress-fill"></div></div>
+        <div class="status" id="progress-text">Loading engine…</div>
+        <div class="chips">
+          <span class="chip">LOCAL</span><span class="chip">REGIONAL</span><span class="chip">NATIONAL</span><span class="chip">CONTINENTAL</span><span class="chip">GLOBAL</span>
+          <span class="chip">AI XO</span><span class="chip">OFFLINE</span><span class="chip">DETERMINISTIC</span>
+        </div>
+        <div class="foot">First load fetches ~45 MB (Unity WebGL2) — later loads are cached. Best on desktop with a mouse and a 1400×900+ window.<br>
+          Procedural 3D, UI and synthesised audio · no external assets · no account, no network calls.</div>
+        <div id="err"></div>
+      </div>
+    </div>
+    <div id="unity-warning"></div>
+    <button id="fs-btn" type="button">FULLSCREEN</button>
+    <div id="hud-hint">Click the game to focus · F1 controls · F2 AI XO · Esc menu</div>
+  </div>
+  <script>
+    (function () {
+      var canvas = document.querySelector("#unity-canvas");
+      var loading = document.querySelector("#unity-loading-container");
+      var fill = document.querySelector("#progress-fill");
+      var ptext = document.querySelector("#progress-text");
+      var errBox = document.querySelector("#err");
+      var fsBtn = document.querySelector("#fs-btn");
+      var hint = document.querySelector("#hud-hint");
+
+      function unityShowBanner(msg, type) {
+        var warningBanner = document.querySelector("#unity-warning");
+        var div = document.createElement('div');
+        div.innerHTML = msg;
+        warningBanner.appendChild(div);
+        if (type === 'error') { div.style.background = '#e5604a'; div.style.color = '#fff'; }
+        else if (type === 'warning') { div.style.background = '#f2b84b'; }
+        else { div.style.background = '#5fc6d6'; }
+        if (type !== 'error') setTimeout(function () { if (div.parentNode) div.parentNode.removeChild(div); }, 6000);
+      }
+
+      var buildUrl = "Build";
+      var loaderUrl = buildUrl + "/WebGL.loader.js";
+      var config = {
+        arguments: [],
+        dataUrl: buildUrl + "/WebGL.data",
+        frameworkUrl: buildUrl + "/WebGL.framework.js",
+        codeUrl: buildUrl + "/WebGL.wasm",
+        streamingAssetsUrl: "StreamingAssets",
+        fullscreenElementID: "unity-container",
+        companyName: "RecoveryTide Studio",
+        productName: "Recovery Tide",
+        productVersion: "1.0",
+        autoSyncPersistentDataPath: true,
+        showBanner: unityShowBanner,
+        devicePixelRatio: Math.min(window.devicePixelRatio || 1, 1.5)
+      };
+
+      function fail(message) {
+        ptext.textContent = "Failed to start";
+        errBox.style.display = 'block';
+        errBox.textContent = "Could not start the WebGL player: " + message + ". Try a desktop browser with WebGL2 enabled, or download the Windows build from the GitHub releases page.";
+        loading.classList.remove('hidden');
+      }
+
+      var script = document.createElement("script");
+      script.src = loaderUrl;
+      script.onload = function () {
+        createUnityInstance(canvas, config, function (progress) {
+          var pct = Math.round(100 * progress);
+          fill.style.width = pct + "%";
+          ptext.textContent = progress < 1 ? ("Loading engine & synthesising world… " + pct + "%") : "Starting…";
+        }).then(function (unityInstance) {
+          window.__rtUnity = unityInstance;
+          loading.classList.add('hidden');
+          setTimeout(function () { loading.style.display = 'none'; }, 500);
+          fsBtn.style.display = 'block';
+          fsBtn.onclick = function () { unityInstance.SetFullscreen(1); };
+          canvas.addEventListener('pointerdown', function () { hint.style.opacity = '0.25'; }, { once: true });
+          canvas.focus();
+        }).catch(function (message) { fail(message); });
+      };
+      script.onerror = function () { fail("loader script missing"); };
+      document.body.appendChild(script);
+    })();
+  </script>
+</body>
+</html>
