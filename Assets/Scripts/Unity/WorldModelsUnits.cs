@@ -65,32 +65,127 @@ namespace RecoveryTide.Unity
             }
         }
 
-        // ---- shared figure + weapons (much richer than the R7 block-figure: legs, boots, arms, vest, helmet, rifle)
-        static void Soldier(MeshBuilder m, float u, float v, float y0, float s, Color legs, Color torso, Color vest, Color helmet, bool pack, Color packCol, bool rifle)
+        // ---- shared figure + weapons: stylised low-poly person (feet at y0, full height ~0.71*s) with a clear
+        // silhouette from the isometric camera: boots, two legs, hips/belt, tapered torso with plate carrier,
+        // shoulders + arms + hands, neck, head with visor, helmet / hard hat, backpack and an optional held rifle.
+        // kit bits: 1 rifle, 2 backpack, 4 hard hat (hi-vis), 8 visor/goggles, 16 red cross, 32 radio antenna, 64 long coat.
+        static void Person(MeshBuilder m, float u, float v, float y0, float s, float stride,
+            Color legs, Color torso, Color vest, Color helmet, Color packCol, int kit)
         {
-            float hs = 0.5f * s;
-            // boots + legs
-            m.Box(u - 0.05f * s, y0, v, 0.07f * s, 0.11f * s, 0.05f * s, Trunk, Trunk);
-            m.Box(u + 0.05f * s, y0, v, 0.07f * s, 0.11f * s, 0.05f * s, Trunk, Trunk);
-            m.Box(u - 0.05f * s, y0 + 0.05f * s, v, 0.065f * s, 0.085f * s, 0.1f * s, legs, legs);
-            m.Box(u + 0.05f * s, y0 + 0.05f * s, v, 0.065f * s, 0.085f * s, 0.1f * s, legs, legs);
-            // torso + vest + belt
-            m.Box(u, y0 + 0.14f * s, v, 0.18f * s, 0.115f * s, 0.16f * s, torso, torso);
-            m.Box(u, y0 + 0.165f * s, v + 0.012f * s, 0.2f * s, 0.125f * s, 0.09f * s, vest, Mul(vest, 1.1f));
-            m.Box(u, y0 + 0.15f * s, v + 0.015f * s, 0.19f * s, 0.125f * s, 0.025f * s, SteelDk, SteelDk);
-            // arms
-            m.Box(u - 0.115f * s, y0 + 0.15f * s, v + 0.02f * s, 0.045f * s, 0.075f * s, 0.135f * s, torso, torso);
-            m.Box(u + 0.115f * s, y0 + 0.15f * s, v + 0.02f * s, 0.045f * s, 0.075f * s, 0.135f * s, torso, torso);
-            // head + helmet with brim
-            m.Box(u, y0 + 0.3f * s, v, 0.095f * s, 0.095f * s, 0.085f * s, hs > 0f ? Hex(0xC9A07E) : Hex(0xC9A07E), Hex(0xC9A07E));
-            m.Box(u, y0 + 0.355f * s, v, 0.135f * s, 0.135f * s, 0.07f * s, helmet, Mul(helmet, 1.12f));
-            m.Box(u, y0 + 0.35f * s, v + 0.062f * s, 0.15f * s, 0.045f * s, 0.02f * s, Mul(helmet, 0.85f), Mul(helmet, 0.85f));
-            if (pack) m.Box(u, y0 + 0.15f * s, v - 0.095f * s, 0.135f * s, 0.07f * s, 0.15f * s, packCol, Mul(packCol, 1.15f));
+            Color skin = Hex(0xC99B7A), boot = Hex(0x2A2A28), belt = Hex(0x33322E), dark = Hex(0x23262A), glove = Hex(0x2E2F30);
+            bool rifle = (kit & 1) != 0, pack = (kit & 2) != 0, hardHat = (kit & 4) != 0, visor = (kit & 8) != 0,
+                 cross = (kit & 16) != 0, radio = (kit & 32) != 0;
+            float st = stride * 0.045f * s;
+            // ---- boots (toes forward +v) + legs with a subtle stride + knee pads
+            for (int side = -1; side <= 1; side += 2)
+            {
+                float lu = side * 0.052f * s, lv = side * st;
+                m.Box(u + lu, y0, v + lv + 0.018f * s, 0.082f * s, 0.135f * s, 0.05f * s, boot, Mul(boot, 1.3f), boot);
+                m.Box(u + lu, y0 + 0.045f * s, v + lv, 0.078f * s, 0.092f * s, 0.22f * s, (side < 0 ? legs : Mul(legs, 0.92f)), legs);
+                if (rifle || cross) m.Box(u + lu, y0 + 0.15f * s, v + lv + 0.045f * s, 0.07f * s, 0.03f * s, 0.06f * s, Mul(legs, 0.72f), Mul(legs, 0.82f));
+            }
+            // ---- hips + belt with buckle
+            m.Box(u, y0 + 0.25f * s, v, 0.20f * s, 0.115f * s, 0.075f * s, Mul(legs, 0.85f), Mul(legs, 0.95f));
+            m.Box(u, y0 + 0.30f * s, v, 0.215f * s, 0.125f * s, 0.035f * s, belt, belt);
+            m.Box(u, y0 + 0.303f * s, v + 0.064f * s, 0.045f * s, 0.02f * s, 0.03f * s, Steel, Steel);
+            // ---- torso (lower + broader chest) + plate carrier / vest
+            m.Box(u, y0 + 0.33f * s, v, 0.20f * s, 0.12f * s, 0.08f * s, torso, torso);
+            m.Box(u, y0 + 0.41f * s, v, 0.235f * s, 0.135f * s, 0.11f * s, torso, Mul(torso, 1.08f));
+            m.Box(u, y0 + 0.335f * s, v + 0.008f * s, 0.215f * s, 0.135f * s, 0.17f * s, vest, Mul(vest, 1.08f));
+            if (cross)
+            {
+                // red cross on the back of the white coat + red armband
+                m.Box(u, y0 + 0.39f * s, v - 0.068f * s, 0.03f * s, 0.012f * s, 0.085f * s, Red, Red);
+                m.Box(u, y0 + 0.415f * s, v - 0.068f * s, 0.085f * s, 0.012f * s, 0.03f * s, Red, Red);
+                m.Box(u - 0.13f * s, y0 + 0.40f * s, v + 0.02f * s, 0.05f * s, 0.10f * s, 0.035f * s, Red, Red);
+            }
+            else
+            {
+                // front pouches
+                m.Box(u - 0.055f * s, y0 + 0.345f * s, v + 0.076f * s, 0.06f * s, 0.03f * s, 0.085f * s, Mul(vest, 0.8f), Mul(vest, 0.9f));
+                m.Box(u + 0.055f * s, y0 + 0.345f * s, v + 0.076f * s, 0.06f * s, 0.03f * s, 0.085f * s, Mul(vest, 0.8f), Mul(vest, 0.9f));
+            }
+            if (hardHat)
+            {
+                // reflective hi-vis bands front and back
+                m.Box(u, y0 + 0.40f * s, v - 0.071f * s, 0.20f * s, 0.012f * s, 0.035f * s, Hex(0xF4F0D8), Hex(0xF4F0D8));
+                m.Box(u, y0 + 0.40f * s, v + 0.073f * s, 0.20f * s, 0.012f * s, 0.035f * s, Hex(0xF4F0D8), Hex(0xF4F0D8));
+            }
+            // ---- shoulders + arms
+            for (int side = -1; side <= 1; side += 2)
+            {
+                float su = side * 0.135f * s;
+                m.Box(u + su, y0 + 0.405f * s, v + 0.005f * s, 0.078f * s, 0.10f * s, 0.075f * s, Mul(torso, 1.05f), Mul(torso, 1.15f));
+                if (rifle && side > 0)
+                {
+                    // right arm bent forward to the trigger grip
+                    m.Limb(u + su, y0 + 0.43f * s, v + 0.01f * s, u + 0.12f * s, y0 + 0.37f * s, v + 0.10f * s, 0.038f * s, 0.034f * s, 5, torso);
+                    m.Limb(u + 0.12f * s, y0 + 0.37f * s, v + 0.10f * s, u + 0.07f * s, y0 + 0.375f * s, v + 0.17f * s, 0.034f * s, 0.03f * s, 5, vest);
+                    m.Box(u + 0.065f * s, y0 + 0.35f * s, v + 0.185f * s, 0.05f * s, 0.055f * s, 0.05f * s, glove, glove);
+                }
+                else if (rifle && side < 0)
+                {
+                    // left arm reaches forward to support the handguard
+                    m.Limb(u + su, y0 + 0.43f * s, v + 0.01f * s, u - 0.03f * s, y0 + 0.38f * s, v + 0.14f * s, 0.038f * s, 0.034f * s, 5, torso);
+                    m.Limb(u - 0.03f * s, y0 + 0.38f * s, v + 0.14f * s, u + 0.045f * s, y0 + 0.38f * s, v + 0.28f * s, 0.032f * s, 0.028f * s, 5, vest);
+                    m.Box(u + 0.03f * s, y0 + 0.36f * s, v + 0.265f * s, 0.05f * s, 0.06f * s, 0.05f * s, glove, glove);
+                }
+                else
+                {
+                    // relaxed arm swinging slightly forward
+                    m.Limb(u + su, y0 + 0.43f * s, v + 0.01f * s, u + side * 0.15f * s, y0 + 0.31f * s, v + 0.05f * s, 0.038f * s, 0.032f * s, 5, torso);
+                    m.Box(u + side * 0.15f * s, y0 + 0.265f * s, v + 0.055f * s, 0.05f * s, 0.055f * s, 0.055f * s, skin, skin);
+                }
+            }
+            // ---- neck + head + face
+            m.Box(u, y0 + 0.515f * s, v + 0.004f * s, 0.07f * s, 0.07f * s, 0.03f * s, Mul(skin, 0.88f), Mul(skin, 0.88f));
+            m.Box(u, y0 + 0.54f * s, v + 0.004f * s, 0.105f * s, 0.115f * s, 0.12f * s, skin, skin);
+            if (visor)
+                m.Box(u, y0 + 0.595f * s, v + 0.058f * s, 0.09f * s, 0.022f * s, 0.032f * s, dark, Hex(0x4A5E6A));
+            else if (!hardHat)
+                m.Box(u, y0 + 0.585f * s, v + 0.062f * s, 0.032f * s, 0.025f * s, 0.05f * s, Mul(skin, 0.86f), Mul(skin, 0.86f));
+            // ---- helmet / hard hat
+            if (hardHat)
+            {
+                m.Cyl(u, y0 + 0.635f * s, v + 0.004f * s, 0.084f * s, 0.062f * s, 0.055f * s, 8, helmet, Mul(helmet, 1.18f));
+                m.Box(u, y0 + 0.635f * s, v + 0.088f * s, 0.135f * s, 0.075f * s, 0.022f * s, Mul(helmet, 0.92f), Mul(helmet, 1.08f));
+                m.Box(u, y0 + 0.688f * s, v + 0.004f * s, 0.03f * s, 0.11f * s, 0.018f * s, Mul(helmet, 0.92f), Mul(helmet, 1.1f));
+            }
+            else
+            {
+                m.Box(u, y0 + 0.60f * s, v + 0.002f * s, 0.15f * s, 0.155f * s, 0.065f * s, Mul(helmet, 0.9f), Mul(helmet, 1.1f));
+                m.Cyl(u, y0 + 0.665f * s, v + 0.002f * s, 0.07f * s, 0.048f * s, 0.045f * s, 8, helmet, Mul(helmet, 1.18f));
+                m.Box(u, y0 + 0.605f * s, v + 0.083f * s, 0.14f * s, 0.035f * s, 0.02f * s, Mul(helmet, 0.8f), Mul(helmet, 0.9f));
+                m.Box(u + 0.082f * s, y0 + 0.635f * s, v + 0.03f * s, 0.032f * s, 0.06f * s, 0.035f * s, Mul(helmet, 0.75f), Mul(helmet, 0.9f));
+            }
+            // ---- backpack + bedroll + radio antenna
+            if (pack)
+            {
+                m.Box(u, y0 + 0.33f * s, v - 0.10f * s, 0.17f * s, 0.085f * s, 0.17f * s, packCol, Mul(packCol, 1.15f));
+                m.Drum(u - 0.085f * s, y0 + 0.505f * s, v - 0.105f * s, u + 0.085f * s, y0 + 0.505f * s, v - 0.105f * s, 0.036f * s, 6, Mul(packCol, 0.85f), Mul(packCol, 1.05f));
+                if (radio)
+                {
+                    m.Cyl(u - 0.075f * s, y0 + 0.50f * s, v - 0.105f * s, 0.012f * s, 0.007f * s, 0.36f * s, 4, SteelDk, SteelDk);
+                    m.Box(u - 0.075f * s, y0 + 0.85f * s, v - 0.105f * s, 0.03f * s, 0.03f * s, 0.03f * s, Teal, TealLt);
+                }
+            }
+            // ---- rifle held across the chest (muzzle forward +v)
             if (rifle)
             {
-                m.Box(u + 0.07f * s, y0 + 0.2f * s, v + 0.1f * s, 0.03f * s, 0.28f * s, 0.035f * s, Hex(0x26292D), Hex(0x26292D));
-                m.Box(u + 0.07f * s, y0 + 0.2f * s, v - 0.02f * s, 0.035f * s, 0.08f * s, 0.06f * s, WoodDk, WoodDk);
+                Color gun = Hex(0x26292D), gunLt = Hex(0x3B4046), fur = WoodDk;
+                m.BoxR(u + 0.05f * s, y0 + 0.355f * s, v + 0.255f * s, 0.042f * s, 0.30f * s, 0.05f * s, -0.12f, gun, gunLt, gun);
+                m.BoxR(u + 0.10f * s, y0 + 0.345f * s, v - 0.01f * s, 0.05f * s, 0.20f * s, 0.07f * s, -0.12f, fur, Mul(fur, 1.15f), fur);
+                m.Box(u + 0.03f * s, y0 + 0.30f * s, v + 0.09f * s, 0.035f * s, 0.055f * s, 0.09f * s, gun, gunLt);
+                m.Limb(u + 0.04f * s, y0 + 0.385f * s, v + 0.395f * s, u + 0.03f * s, y0 + 0.39f * s, v + 0.50f * s, 0.018f * s, 0.014f * s, 5, gun);
+                m.Box(u + 0.03f * s, y0 + 0.407f * s, v + 0.16f * s, 0.03f * s, 0.08f * s, 0.03f * s, gunLt, gunLt);
             }
+        }
+
+        // ---- legacy adapter used by vehicle crews (keeps the old parameter list, renders the new person figure)
+        static void Soldier(MeshBuilder m, float u, float v, float y0, float s, Color legs, Color torso, Color vest, Color helmet, bool pack, Color packCol, bool rifle)
+        {
+            int kit = (rifle ? 1 : 0) | (pack ? 2 : 0) | 8;
+            Person(m, u, v, y0, s * 1.05f, 0f, legs, torso, vest, helmet, packCol, kit);
         }
 
         static void MiniCrate(MeshBuilder m, float u, float y, float v, float s, Color body, Color trim, float yaw)
@@ -108,52 +203,46 @@ namespace RecoveryTide.Unity
 
         static void UEng(MeshBuilder m)
         {
-            Color legs = Hex(0x5A5F52), torso = Khaki, vest = Orange, helm = Orange, pack = Hex(0x9A6A3A);
-            Soldier(m, -0.16f, 0.02f, 0f, 0.92f, legs, torso, vest, helm, true, pack, false);
-            Soldier(m, 0.14f, -0.04f, 0f, 0.9f, legs, torso, vest, helm, true, pack, false);
-            Soldier(m, -0.02f, 0.2f, 0f, 0.86f, legs, torso, vest, helm, false, pack, false);
-            // engineer tools: shovel, toolbox, ammo crate, cone
-            m.Box(-0.02f, 0.06f, -0.18f, 0.24f, 0.15f, 0.14f, Orange, Amber);
-            m.Box(-0.02f, 0.2f, -0.18f, 0.2f, 0.04f, 0.03f, SteelDk, SteelDk);
-            m.Limb(-0.19f, 0.06f, 0.16f, -0.26f, 0.4f, 0.4f, 0.022f, 0.022f, 4, WoodDk);
-            m.BoxR(-0.265f, 0.36f, 0.42f, 0.11f, 0.1f, 0.015f, 0.5f, SteelDk, Steel, SteelDk);
-            MiniCrate(m, 0.24f, 0f, 0.12f, 0.17f, Olive, OliveDk, 0.2f);
-            TrafficCone(m, 0.28f, 0f, -0.14f);
+            Color legs = Hex(0x565B50), torso = Hex(0xCDBB8A), vest = Hex(0xE8862F), hard = Hex(0xF0A030), pack = Hex(0x9A6A3A);
+            // two field engineers (hi-vis vests, hard hats) + compact tool kit at the rear so the people stay readable
+            Person(m, -0.13f, 0.07f, 0f, 0.84f, 0.6f, legs, torso, vest, hard, pack, 2 | 4);
+            Person(m, 0.14f, 0.0f, 0f, 0.82f, -0.5f, legs, torso, vest, hard, pack, 2 | 4 | 32);
+            // toolbox, shovel and a traffic cone
+            m.Box(-0.02f, 0f, -0.24f, 0.24f, 0.15f, 0.13f, OrangeDk, Orange);
+            m.Box(-0.02f, 0.13f, -0.24f, 0.26f, 0.04f, 0.025f, SteelDk, SteelDk);
+            m.Box(-0.02f, 0.06f, -0.24f, 0.04f, 0.16f, 0.03f, Steel, Steel);
+            m.Limb(0.30f, 0.02f, 0.10f, 0.36f, 0.48f, 0.26f, 0.022f, 0.022f, 4, Wood);
+            m.BoxR(0.365f, 0.47f, 0.265f, 0.13f, 0.12f, 0.02f, 0.45f, SteelDk, Steel, SteelDk);
+            TrafficCone(m, -0.30f, 0f, 0.10f);
         }
 
         static void USec(MeshBuilder m)
         {
-            Color legs = Hex(0x4F5440), torso = Olive, vest = OliveLt, helm = Khaki, pack = Hex(0x6E6A4A);
-            Soldier(m, -0.15f, 0.04f, 0f, 0.95f, legs, torso, vest, helm, true, pack, true);
-            Soldier(m, 0.14f, 0.02f, 0f, 0.95f, legs, torso, vest, helm, true, pack, true);
-            Soldier(m, 0f, -0.16f, 0f, 0.93f, legs, torso, vest, helm, false, pack, true);
-            // squad leader with radio
-            Soldier(m, 0.02f, 0.2f, 0f, 0.9f, legs, torso, vest, helm, true, pack, true);
-            m.Cyl(0.1f, 0.36f, 0.05f, 0.012f, 0.008f, 0.28f, 4, SteelDk, SteelDk);
-            // sandbag mini-nest + pennant
-            Sandbags(m, -0.02f, 0f, -0.24f, 0.36f, 0.14f, 3, true, Hex(0xB5A27A), Hex(0x8E7C58));
-            m.Cyl(-0.26f, 0f, 0.16f, 0.022f, 0.016f, 0.5f, 5, SteelDk, SteelDk);
-            m.Box(-0.16f, 0.4f, 0.16f, 0.2f, 0.02f, 0.12f, Teal, TealLt);
-            MiniCrate(m, 0.26f, 0f, -0.18f, 0.18f, Olive, OliveDk, 0.25f);
+            Color legs = Hex(0x4D5240), torso = Olive, vest = Hex(0x6F7A47), helm = Khaki, pack = Hex(0x6E6A4A);
+            // 3-soldier fireteam in a loose wedge + radio operator, low sandbag nest and pennant at the rear
+            Person(m, -0.17f, 0.10f, 0f, 0.86f, 0.7f, legs, torso, vest, helm, pack, 1 | 2 | 8);
+            Person(m, 0.17f, 0.06f, 0f, 0.86f, -0.6f, legs, torso, vest, helm, pack, 1 | 2 | 8);
+            Person(m, 0.0f, -0.12f, 0f, 0.86f, 0.2f, legs, torso, vest, helm, pack, 1 | 2 | 8 | 32);
+            Sandbags(m, -0.12f, 0f, -0.30f, 0.34f, 0.12f, 3, true, Hex(0xB5A27A), Hex(0x8E7C58));
+            m.Cyl(0.27f, 0f, -0.27f, 0.022f, 0.016f, 0.62f, 5, SteelDk, SteelDk);
+            m.Box(0.36f, 0.50f, -0.27f, 0.19f, 0.02f, 0.11f, Teal, TealLt);
         }
 
         static void UMed(MeshBuilder m)
         {
-            Color legs = Hex(0x6A6E62), torso = White, vest = Red, helm = White, pack = Hex(0xD0CCC0);
-            Soldier(m, -0.16f, -0.04f, 0f, 0.9f, legs, torso, vest, helm, true, pack, false);
-            Soldier(m, 0.16f, -0.04f, 0f, 0.9f, legs, torso, vest, helm, true, pack, false);
-            // stretcher between the two medics (poles + white sheet + red cross)
-            m.Limb(-0.22f, 0.16f, -0.2f, -0.22f, 0.16f, 0.26f, 0.022f, 0.022f, 4, SteelDk);
-            m.Limb(0.22f, 0.16f, -0.2f, 0.22f, 0.16f, 0.26f, 0.022f, 0.022f, 4, SteelDk);
-            m.Box(0f, 0.17f, 0.03f, 0.42f, 0.46f, 0.035f, White, White);
-            m.Box(0f, 0.205f, 0.03f, 0.07f, 0.2f, 0.012f, Red, Red);
-            m.Box(0f, 0.205f, 0.03f, 0.2f, 0.07f, 0.012f, Red, Red);
-            // medic flag (white with red cross)
-            m.Cyl(0.28f, 0f, -0.22f, 0.022f, 0.016f, 0.56f, 5, SteelDk, SteelDk);
-            m.Box(0.36f, 0.4f, -0.22f, 0.18f, 0.02f, 0.14f, White, White);
-            m.Box(0.36f, 0.43f, -0.208f, 0.035f, 0.015f, 0.08f, Red, Red);
-            m.Box(0.36f, 0.455f, -0.208f, 0.08f, 0.015f, 0.035f, Red, Red);
-            MiniCrate(m, -0.24f, 0f, 0.12f, 0.17f, White, Red, 0.2f);
+            Color legs = Hex(0x6A6E62), torso = Hex(0xF1ECE0), vest = Hex(0xE9E3D2), helm = White, pack = Hex(0xE2DDD0);
+            // two medics (white coats, red-cross packs) with a stretcher and medic flag on the ground behind
+            Person(m, -0.13f, 0.09f, 0f, 0.84f, 0.4f, legs, torso, vest, helm, pack, 2 | 8 | 16);
+            Person(m, 0.13f, 0.09f, 0f, 0.84f, -0.4f, legs, torso, vest, helm, pack, 2 | 8 | 16);
+            m.Limb(-0.25f, 0.05f, -0.32f, -0.25f, 0.05f, -0.05f, 0.022f, 0.022f, 4, SteelDk);
+            m.Limb(0.25f, 0.05f, -0.32f, 0.25f, 0.05f, -0.05f, 0.022f, 0.022f, 4, SteelDk);
+            m.Box(0f, 0.055f, -0.185f, 0.45f, 0.27f, 0.035f, Hex(0xF4F0E6), White);
+            m.Box(0f, 0.09f, -0.185f, 0.065f, 0.21f, 0.012f, Red, Red);
+            m.Box(0f, 0.09f, -0.185f, 0.21f, 0.065f, 0.012f, Red, Red);
+            m.Cyl(0.30f, 0f, -0.29f, 0.022f, 0.016f, 0.62f, 5, SteelDk, SteelDk);
+            m.Box(0.39f, 0.46f, -0.29f, 0.19f, 0.02f, 0.14f, White, White);
+            m.Box(0.39f, 0.49f, -0.278f, 0.038f, 0.015f, 0.08f, Red, Red);
+            m.Box(0.39f, 0.515f, -0.278f, 0.08f, 0.015f, 0.038f, Red, Red);
         }
 
         static void UTruck(MeshBuilder m)
@@ -368,25 +457,25 @@ namespace RecoveryTide.Unity
             m.Box(u + 0.08f * s, y + 0.24f * s, v, 0.08f * s, 0.08f * s, 0.07f * s, Teal, TealLt);
         }
 
-        static void RaiderFigure(MeshBuilder m, float u, float v, float y0, float s, bool carrying)
+        static void RaiderFigure(MeshBuilder m, float u, float v, float y0, float s, bool carrying, float stride)
         {
-            Color legs = Hex(0x33363B), torso = Gunmetal, vest = Crimson, helm = Rust;
-            Soldier(m, u, v, y0, s, legs, torso, vest, helm, true, GunLt, true);
-            m.Box(u - 0.1f * s, y0 + 0.24f * s, v + 0.03f * s, 0.19f * s, 0.13f * s, 0.028f * s, Crimson, Mul(Crimson, 1.15f));   // armband
+            Color legs = Hex(0x33363B), torso = Hex(0x4A4E55), vest = CrimsonDk, helm = Rust, pack = GunLt;
+            Person(m, u, v, y0, s, stride, legs, torso, vest, helm, pack, 1 | 2 | 8);
+            // crimson armband on the left shoulder
+            m.Box(u - 0.13f * s, y0 + 0.435f * s, v + 0.045f * s, 0.085f * s, 0.06f * s, 0.045f * s, Crimson, Mul(Crimson, 1.15f));
         }
 
         static void RSquad(MeshBuilder m, bool carrying)
         {
-            Color rag = Hex(0x5A3A32);
-            RaiderFigure(m, -0.14f, 0.02f, 0f, 0.93f, false);
-            RaiderFigure(m, 0.13f, -0.05f, 0f, 0.9f, false);
-            RaiderFigure(m, 0f, -0.2f, 0f, 0.86f, false);
-            // ragged crimson pennant + stolen crate
-            m.Cyl(-0.25f, 0f, 0.16f, 0.02f, 0.014f, 0.56f, 5, SteelDk, SteelDk);
-            m.Box(-0.25f, 0.14f, 0.18f, 0.19f, 0.02f, 0.23f, CrimsonDk, CrimsonDk);
-            m.Box(-0.15f, 0.34f, 0.18f, 0.2f, 0.02f, 0.1f, Crimson, Crimson);
-            m.BoxR(0.26f, 0f, 0.1f, 0.2f, 0.18f, 0.16f, 0.3f, Rust, Ochre, Rust);
-            if (carrying) LootBundle(m, 0.02f, 0.34f, -0.22f, 0.8f);
+            // three raiders in a loose wedge + ragged crimson pennant and stolen crate behind them
+            RaiderFigure(m, -0.16f, 0.08f, 0f, 0.84f, false, 0.6f);
+            RaiderFigure(m, 0.16f, 0.04f, 0f, 0.84f, false, -0.6f);
+            RaiderFigure(m, 0f, -0.14f, 0f, 0.84f, false, 0.2f);
+            m.Cyl(-0.27f, 0f, -0.28f, 0.02f, 0.014f, 0.66f, 5, SteelDk, SteelDk);
+            m.Box(-0.27f, 0.46f, -0.26f, 0.2f, 0.02f, 0.22f, CrimsonDk, CrimsonDk);
+            m.Box(-0.27f, 0.50f, -0.24f, 0.2f, 0.02f, 0.09f, Crimson, Crimson);
+            m.BoxR(0.26f, 0f, -0.21f, 0.19f, 0.17f, 0.15f, 0.3f, Rust, Ochre, Rust);
+            if (carrying) LootBundle(m, 0.02f, 0.40f, -0.30f, 0.78f);
         }
 
         static void RTechnical(MeshBuilder m, bool carrying)
@@ -423,19 +512,19 @@ namespace RecoveryTide.Unity
 
         static void RSapper(MeshBuilder m, bool carrying)
         {
-            Color gm = Gunmetal, rust = Rust, ochre = Ochre, crim = CrimsonDk;
-            RaiderFigure(m, -0.16f, 0f, 0f, 0.92f, false);
-            RaiderFigure(m, 0.14f, -0.04f, 0f, 0.88f, false);
-            // big demo charge with crimson blinking core + wires + toolbag
-            m.BoxR(0f, 0f, 0.16f, 0.4f, 0.3f, 0.26f, 0.1f, Hex(0x4A3B2C), Ochre, Hex(0x3A2E22));
-            m.BoxR(0f, 0.05f, 0.16f, 0.42f, 0.32f, 0.06f, 0.1f, SteelDk, SteelDk, SteelDk);
-            m.BoxR(0f, 0.2f, 0.16f, 0.42f, 0.32f, 0.05f, 0.1f, SteelDk, SteelDk, SteelDk);
-            m.Cyl(0f, 0.26f, 0.16f, 0.07f, 0.06f, 0.07f, 8, Crimson, Red);
-            m.Cyl(0f, 0.33f, 0.16f, 0.03f, 0.03f, 0.05f, 6, Red, Red);
-            m.Limb(-0.1f, 0.28f, 0.26f, -0.24f, 0.3f, 0.3f, 0.012f, 0.012f, 4, Red);
-            m.Limb(0.1f, 0.28f, 0.06f, 0.24f, 0.34f, 0.02f, 0.012f, 0.012f, 4, ochre);
-            m.Box(-0.26f, 0f, -0.1f, 0.22f, 0.16f, 0.16f, rust, gm, rust);
-            if (carrying) LootBundle(m, 0.02f, 0.42f, -0.2f, 0.8f);
+            Color gm = Gunmetal, rust = Rust, ochre = Ochre;
+            // two sappers + demo charge pack on the ground behind them (blinking crimson core, wires, toolbag)
+            RaiderFigure(m, -0.15f, 0.07f, 0f, 0.84f, false, 0.5f);
+            RaiderFigure(m, 0.15f, 0.03f, 0f, 0.82f, false, -0.5f);
+            m.BoxR(0f, 0f, -0.27f, 0.36f, 0.26f, 0.22f, 0.08f, Hex(0x4A3B2C), Ochre, Hex(0x3A2E22));
+            m.BoxR(0f, 0.04f, -0.27f, 0.38f, 0.28f, 0.055f, 0.08f, SteelDk, SteelDk, SteelDk);
+            m.BoxR(0f, 0.16f, -0.27f, 0.38f, 0.28f, 0.045f, 0.08f, SteelDk, SteelDk, SteelDk);
+            m.Cyl(0f, 0.22f, -0.27f, 0.06f, 0.05f, 0.065f, 8, Crimson, Red);
+            m.Cyl(0f, 0.285f, -0.27f, 0.028f, 0.024f, 0.045f, 6, Red, Red);
+            m.Limb(-0.1f, 0.24f, -0.19f, -0.26f, 0.28f, -0.06f, 0.012f, 0.012f, 4, Red);
+            m.Limb(0.1f, 0.24f, -0.35f, 0.26f, 0.30f, -0.43f, 0.012f, 0.012f, 4, ochre);
+            m.Box(-0.29f, 0f, 0.06f, 0.2f, 0.15f, 0.15f, rust, gm, rust);
+            if (carrying) LootBundle(m, 0.02f, 0.42f, -0.30f, 0.78f);
         }
 
         static void RColumn(MeshBuilder m, bool carrying)

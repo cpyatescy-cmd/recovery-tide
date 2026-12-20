@@ -95,6 +95,14 @@ namespace RecoveryTide.Unity
         }
         readonly Dictionary<string, EntitySlot> slots = new Dictionary<string, EntitySlot>();
 
+        // ---- R17 combat FX: transient tracers, muzzle flashes and impact sparks (runtime mesh rebuilt while shots are alive)
+        public class TracerFx { public float X0, Y0, H0, X1, Y1, H1, Age, Life, Width; public Color Col; public int Kind; }
+        readonly List<TracerFx> tracers = new List<TracerFx>();
+        Mesh fxMesh; GameObject fxGo; MeshFilter fxMf; MeshRenderer fxMr;
+        public bool fxPaused;
+        public int ActiveTracers { get { return tracers.Count; } }
+        public int TracersSpawned { get; private set; }
+
         // ================================================================ height field
         /// <summary>Bilinear displaced ground height at tile coordinates (clamped to the board).</summary>
         public float GroundHeight(double tx, double ty)
@@ -824,6 +832,118 @@ namespace RecoveryTide.Unity
             groundTex.Apply(false, false);
         }
 
+        // ================================================================ R17 combat FX (tracers / muzzle flashes / impacts)
+        void EnsureFxObject()
+        {
+            if (fxGo != null || detailMat == null) return;
+            fxGo = new GameObject("CombatFx");
+            fxGo.transform.SetParent(transform, false);
+            fxMf = fxGo.AddComponent<MeshFilter>();
+            fxMr = fxGo.AddComponent<MeshRenderer>();
+            fxMr.sharedMaterial = detailMat;
+            fxMr.shadowCastingMode = ShadowCastingMode.Off;
+            fxMr.receiveShadows = false;
+            fxMr.lightProbeUsage = LightProbeUsage.Off;
+            fxMr.reflectionProbeUsage = ReflectionProbeUsage.Off;
+        }
+
+        /// <summary>Spawns one visual tracer round (kind 0 = friendly bullet, 1 = tower shell, 2 = enemy fire).</summary>
+        public void TracerShot(double x0, double y0, float h0, double x1, double y1, float h1, Color col, float width, float life, int kind)
+        {
+            if (detailMat == null) return;
+            EnsureFxObject();
+            if (tracers.Count >= 96) tracers.RemoveAt(0);
+            TracerFx t = new TracerFx();
+            t.X0 = (float)x0; t.Y0 = (float)y0; t.H0 = h0; t.X1 = (float)x1; t.Y1 = (float)y1; t.H1 = h1;
+            t.Col = col; t.Width = width; t.Life = life; t.Kind = kind;
+            t.Age = 0.028f + (tracers.Count % 3) * 0.011f;   // stagger so a frozen frame shows streak + impact variety
+            tracers.Add(t);
+            TracersSpawned++;
+        }
+
+        public bool TryGetTracerFocus(out float fx, out float fy)
+        {
+            fx = 0f; fy = 0f;
+            if (tracers.Count == 0) return false;
+            double sx = 0, sy = 0; int n = 0;
+            for (int i = 0; i < tracers.Count && i < 8; i++) { sx += (tracers[i].X0 + tracers[i].X1) * 0.5; sy += (tracers[i].Y0 + tracers[i].Y1) * 0.5; n++; }
+            fx = (float)(sx / n); fy = (float)(sy / n); return n > 0;
+        }
+
+        void Update()
+        {
+            if (tracers.Count == 0) return;
+            float dt = Mathf.Min(Time.deltaTime, 0.1f);
+            if (!fxPaused)
+            {
+                for (int i = tracers.Count - 1; i >= 0; i--)
+                {
+                    tracers[i].Age += dt;
+                    if (tracers[i].Age >= tracers[i].Life) tracers.RemoveAt(i);
+                }
+            }
+            if (tracers.Count == 0) { if (fxMf != null) fxMf.sharedMesh = null; return; }
+            if (fxMf == null) return;
+            MeshBuilder mb = new MeshBuilder(); mb.Reset();
+            for (int i = 0; i < tracers.Count; i++) BuildTracer(mb, tracers[i]);
+            if (mb.verts.Count == 0) { fxMf.sharedMesh = null; return; }
+            if (fxMesh == null)
+            {
+                fxMesh = new Mesh(); fxMesh.name = "RT_CombatFx"; fxMesh.MarkDynamic();
+                fxMesh.indexFormat = IndexFormat.UInt32;
+                fxMf.sharedMesh = fxMesh;
+            }
+            fxMesh.Clear();
+            fxMesh.SetVertices(mb.verts); fxMesh.SetNormals(mb.norms); fxMesh.SetColors(mb.cols); fxMesh.SetTriangles(mb.tris, 0);
+        }
+
+        void BuildTracer(MeshBuilder mb, TracerFx t)
+        {
+            float g0 = GroundHeight(t.X0, t.Y0), g1 = GroundHeight(t.X1, t.Y1);
+            float ax = t.X0, ay = g0 + t.H0, az = t.Y0;
+            float bx = t.X1, by = g1 + t.H1, bz = t.Y1;
+            float u = Mathf.Clamp01(t.Age / Mathf.Max(0.01f, t.Life));
+            Color glow = t.Col;
+            Color core = t.Kind == 2 ? WorldModels.Hex(0xFFD8C4) : WorldModels.Hex(0xFFF8DE);
+            // 1) muzzle flash for the first third of the shot
+            if (u < 0.36f)
+            {
+                float k = 1f - u / 0.36f;
+                float r = (t.Width * 1.9f + 0.11f) * (0.65f + 0.55f * k);
+                Color mc = Color.Lerp(glow, WorldModels.Hex(0xFFF2B0), 0.55f); mc.a = 1f;
+                mb.Limb(ax - r, ay, az, ax + r, ay, az, r * 0.42f, r * 0.42f, 4, mc);
+                mb.Limb(ax, ay - r * 0.35f, az, ax, ay + r * 0.9f, az, r * 0.36f, r * 0.16f, 4, mc);
+                mb.Limb(ax, ay, az - r * 0.8f, ax, ay, az + r * 0.8f, r * 0.3f, r * 0.3f, 4, mc);
+                mb.Cyl(ax, ay - 0.05f, az, r * 0.5f, r * 0.12f, r * 1.4f, 5, core, mc);
+            }
+            // 2) travelling tracer streak (bright outer glow + white-hot core + bullet head)
+            float flight = 0.7f;
+            float p = Mathf.Clamp01(u / flight);
+            if (u <= flight + 0.12f)
+            {
+                float pe = 1f - (1f - p) * (1f - p);
+                float tailP = Mathf.Clamp01(pe - (t.Kind == 1 ? 0.3f : 0.42f));
+                float hx = Mathf.Lerp(ax, bx, pe), hz = Mathf.Lerp(az, bz, pe), hy = Mathf.Lerp(ay, by, pe) + Mathf.Sin(pe * Mathf.PI) * 0.07f;
+                float tx = Mathf.Lerp(ax, bx, tailP), tz = Mathf.Lerp(az, bz, tailP), ty = Mathf.Lerp(ay, by, tailP) + Mathf.Sin(tailP * Mathf.PI) * 0.07f;
+                mb.Limb(tx, ty, tz, hx, hy, hz, t.Width * 0.35f, t.Width, 4, glow);
+                mb.Limb(tx, ty, tz, hx, hy, hz, t.Width * 0.2f, t.Width * 0.55f, 4, core);
+                mb.Limb(hx, hy, hz, hx + (hx - tx) * 0.18f, hy + (hy - ty) * 0.18f, hz + (hz - tz) * 0.18f, t.Width * 1.2f, t.Width * 0.25f, 4, core);
+            }
+            // 3) impact sparks + flash when the round lands
+            if (u > flight - 0.05f)
+            {
+                float k = Mathf.Clamp01((u - (flight - 0.05f)) / Mathf.Max(0.05f, 1f - flight + 0.05f));
+                float r = (t.Width * 1.8f + 0.12f) * (0.55f + 0.75f * k);
+                Color ic = Color.Lerp(WorldModels.Hex(0xFFE08A), WorldModels.Hex(0xFF8A3C), k); ic.a = 1f;
+                mb.Limb(bx - r, by, bz, bx + r, by, bz, t.Width * 0.4f, t.Width * 0.1f, 4, ic);
+                mb.Limb(bx, by, bz - r, bx, by, bz + r, t.Width * 0.4f, t.Width * 0.1f, 4, ic);
+                mb.Limb(bx, by, bz, bx, by + r * 1.2f, bz, t.Width * 0.4f, t.Width * 0.1f, 4, ic);
+                mb.Limb(bx - r * 0.6f, by + r * 0.25f, bz, bx + r * 0.6f, by - r * 0.25f, bz, t.Width * 0.25f, t.Width * 0.08f, 4, core);
+                float fr = Mathf.Max(0.03f, t.Width * 1.6f * (1f - k * 0.55f));
+                mb.Cyl(bx, by - 0.04f, bz, fr, fr * 1.7f, fr * 1.5f, 6, WorldModels.Hex(0xFFFFFF), ic);
+            }
+        }
+
         // ================================================================ entity sync (R8 hook)
         EntitySlot GetSlot(string id)
         {
@@ -1047,7 +1167,7 @@ namespace RecoveryTide.Unity
                     WorldModels.AddSmokeFx(mb, 0.52f, v.Kind == 0 ? 1.15f : 0.95f, 0.42f, 1.15f);
                 if (v.Kind == 2)
                 {
-                    if ((v.Model ?? "") == "sapper") WorldModels.AddChargeFx(mb, 0f, 0.08f, 0.36f, 1.0f);
+                    if ((v.Model ?? "") == "sapper") WorldModels.AddChargeFx(mb, 0f, 0.08f, -0.27f, 1.0f);
                     if (v.Carrying) WorldModels.AddLootFx(mb, 0f, 0.4f, 0.26f, 1.0f);
                 }
                 if (v.Selected && v.Kind == 0 && (v.Model ?? "") == "tower")
@@ -1259,6 +1379,10 @@ namespace RecoveryTide.Unity
             if (overlayRoot != null) Destroy(overlayRoot.gameObject);
             if (entityRoot != null) Destroy(entityRoot.gameObject);
             groundRoot = detailsRoot = overlayRoot = entityRoot = null;
+            if (fxGo != null) Destroy(fxGo);
+            fxGo = null; fxMf = null; fxMr = null;
+            if (fxMesh != null) Destroy(fxMesh);
+            fxMesh = null; tracers.Clear(); TracersSpawned = 0;
             if (groundMesh != null) Destroy(groundMesh);
             if (detailsMesh != null) Destroy(detailsMesh);
             if (overlayMesh != null) Destroy(overlayMesh);

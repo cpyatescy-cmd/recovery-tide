@@ -3058,6 +3058,7 @@ namespace RecoveryTide.Unity
             d["coach_hints_off"] = hintsOff; d["coach_dismissed_through"] = coachDismissedThrough; d["hud_scale_pct"] = uiScalePct;
             d["audio_ready"] = AudioDirector.Ready; d["audio_clips"] = AudioDirector.ClipCount; d["audio_fired"] = AudioDirector.FiredCount; d["audio_last"] = AudioDirector.LastFired ?? "";
             d["ai_advice"] = aiState != null && aiState.Advice != null && aiState.Advice.Count > 0 ? aiState.Advice[0].Title : "";
+            d["combat_tracers"] = view != null ? view.ActiveTracers : 0;
             d["defeat_screen"] = outcome != "playing" && outcome.Length > 0;
             d["outcome"] = outcome;
             d["tooltip"] = HudTheme.CurrentTipText ?? "";

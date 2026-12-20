@@ -453,6 +453,7 @@ namespace RecoveryTide.Unity
                 case "ai_xo":
                 case "ai_autopilot":
                 case "settings":
+                case "combat_fx":
                     return true;
                 default:
                     return false;
@@ -657,6 +658,28 @@ namespace RecoveryTide.Unity
                                   " hub=" + (z != null && HasBuiltIn(z, "hub") ? "built" : "missing") + " hubZoneSet=" + (sim.State.Regions[0].HubZone == 0 ? "1" : "0") +
                                   " readiness=" + (ci != null ? ci.RegionReadiness : "n/a") + " d=" + st.ZoomD.ToString("0.##", Inv) + " lockHint=" + (string.IsNullOrEmpty(st.LockHint) ? "none" : st.LockHint) +
                                   " tab=" + (hud != null ? hud.OpenTabKey : "no-hud"));
+                        return true;
+                    }
+                case "combat_fx":
+                    {
+                        // R17: drive the live sim tick-by-tick (syncing FX detection) until a firefight is in progress, then freeze the tracers mid-flight for capture
+                        int n = 0, firstHit = -1; string why = "cap";
+                        while (sim.TickCount < 60000 && n < 60000 && sim.State.Meta.Outcome == "playing")
+                        {
+                            if (sim.HasBlockingModal()) RecoveryTide.SimTests.SimBots.ResolveModals(sim, 0);
+                            if (sim.TickCount % 40 == 0) RecoveryTide.SimTests.SimBots.MvpStep(sim);
+                            sim.Tick(); n++;
+                            controller.SyncNow();
+                            if (view.ActiveTracers >= 4) { why = "tracers"; break; }
+                            if (view.ActiveTracers >= 1 && firstHit < 0) firstHit = (int)sim.TickCount;
+                            if (firstHit >= 0 && sim.TickCount - firstHit >= 30) { why = "tracers-relaxed"; break; }
+                        }
+                        controller.DemoPaused = true;
+                        controller.SyncNow();
+                        float tfx, tfy;
+                        if (!view.TryGetTracerFocus(out tfx, out tfy)) { tfx = (float)cx; tfy = (float)cy; }
+                        rig.SetView(0.0, 52.0, 32.0, tfx, tfy, true, true);
+                        Debug.Log("[RecoveryTide] demo combat_fx: sim_t=" + sim.Now.ToString("0.00", Inv) + " ticks=" + n + " stop=" + why + " tracers=" + view.ActiveTracers + " focus=" + tfx.ToString("0.##", Inv) + "," + tfy.ToString("0.##", Inv) + " d=32");
                         return true;
                     }
                 case "settings":
@@ -1141,7 +1164,7 @@ namespace RecoveryTide.Unity
                 Debug.Log("[RecoveryTide] autoplay done: real=" + (Time.realtimeSinceStartup - t0).ToString("0.0", Inv) + "s sim_t=" + sim.Now.ToString("0.0", Inv) +
                           " state=" + (az != null ? az.State : "none") + " outcome=" + sim.State.Meta.Outcome + " L=" + sim.State.Meta.CommandLevel +
                           " built=" + built + " units=" + units + " raiders=" + raiders + " autopilotSteps=" + controller.AutopilotSteps +
-                          " entities=" + view.EntityCount + " " + AudioDirector.StatusLine());
+                          " tracers=" + view.TracersSpawned + " entities=" + view.EntityCount + " " + AudioDirector.StatusLine());
                 yield return null;
                 Application.Quit();
                 yield break;

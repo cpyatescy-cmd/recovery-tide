@@ -38,6 +38,8 @@ The tide is going out. You are the Recovery Logistics Commander rebuilding water
 
 The campaign spans **135 zones / 27 regions / 9 countries / 3 continents** with one continuous orthographic/perspective camera (`d = 2 … 2000`) that zooms seamlessly from unit close-up → tactical → zone overview → regional → national → continental → globe.
 
+Every fighting unit and raider is a readable low-poly **person** (engineers in hi-vis vests and hard hats, an olive security fireteam with rifles, white-coated medics with a stretcher, crimson-armband raiders and sappers). Combat is visible: every shot spawns an animated **tracer round** with muzzle flash and impact sparks — yellow for friendly rifles, orange shells from Defence Towers, crimson return fire from raiders.
+
 ### The AI XO (in-game AI, 100% offline)
 
 Press **F2** (or open it from the title / pause menu):
@@ -140,9 +142,9 @@ See **[Docs/SCENARIOS.md](Docs/SCENARIOS.md)** for what each demo/scenario sets 
 | **SimTests** (`run_sim_tests.ps1 --no-bot`) | A1–A48: determinism, save/load digests, local economy/raids/sites/units, regional ZAM/convoys, national cyber/freight, continental/global attacks, WMD, victory/defeat | **203 / 0** |
 | **Bots** | `MVP` (Secured ≤ 1500 s, Hub ≤ 1900 s), `IDLE` (Local Collapse by Day 6), `SIM`, `REGIONAL` (combine, 5/5 Secured, 0 overruns) | **all PASS** |
 | **Unity gameplay bridge** | Camera band/fits/locks, HUD/controller wiring in the editor batch, AI XO planning + execution, autopilot policy determinism, procedural audio self-test | **19 / 0** |
-| **Unity `RunAll`** | Everything above + Windows x64 build | **exit 0 · `RECOVERY TIDE TESTS PASSED`** |
-| **Live autoplay smoke** | Real windowed player, 45 s at 4× with AI autopilot + audio logging | 180.9 sim-s, 8 buildings, 6 units, 91 autopilot steps, 129 SFX fires over 8 distinct clips, 0 exceptions |
-| **Capture QA** | 40+ windowed D3D11 captures across all tiers, title, AI XO, settings, scenarios, WebGL browser load | 0 exceptions |
+| **Unity `RunAll`** | Everything above + Windows x64 build | **exit 0 · `RECOVERY TIDE TESTS PASSED`** (118.9 s) |
+| **Live autoplay smoke** | Real windowed player, 45 s at 4× with AI autopilot + audio logging | 180.9 sim-s, 8 buildings, 6 units, 91 autopilot steps, **13 tracer rounds**, 132 SFX fires over 8 distinct clips, 0 exceptions |
+| **Capture QA** | 42 windowed D3D11 captures across all tiers, title, AI XO, settings, scenarios, combat FX and the rebuilt unit figures | 0 exceptions |
 
 Evidence and command logs: **[Docs/QA_EVIDENCE.md](Docs/QA_EVIDENCE.md)** · previews in **[Docs/previews/](Docs/previews/)**.
 

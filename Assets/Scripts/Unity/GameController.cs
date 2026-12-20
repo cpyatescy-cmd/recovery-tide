@@ -53,6 +53,12 @@ namespace RecoveryTide.Unity
         }
         public int AutopilotSteps { get { return autopilotSteps; } }
 
+        // ---- R17 combat FX shot detection (purely visual; reads sim state, never mutates it)
+        readonly Dictionary<int, double> fxUnitCd = new Dictionary<int, double>();
+        readonly Dictionary<int, double> fxRaiderCd = new Dictionary<int, double>();
+        readonly Dictionary<int, double[]> fxRaiderPos = new Dictionary<int, double[]>();
+        long fxLastTick = -1;
+
         // ================================================================ wiring
         Boot boot;
         RecoverySim sim;
@@ -198,6 +204,8 @@ namespace RecoveryTide.Unity
             unitRot.Clear(); raiderRot.Clear(); lastPos.Clear();
             tickAcc = 0.0;
             autoRb = null; forcedMaxTier = -1;
+            fxUnitCd.Clear(); fxRaiderCd.Clear(); fxRaiderPos.Clear(); fxLastTick = -1;
+            if (view != null) view.fxPaused = false;
             PruneSelection(Zone());
         }
 
@@ -228,6 +236,7 @@ namespace RecoveryTide.Unity
                 float dt = Mathf.Min(Time.unscaledDeltaTime, 0.25f);
                 if (dt < 0f) dt = 0f;
                 SyncCameraUnlock();
+                if (view != null) view.fxPaused = !IsSimRunning();
                 if (autopilot && sim.HasBlockingModal() && sim.State.Meta.Outcome == "playing")
                 {
                     // AI autopilot answers local event modals with the default (accept/share) choice so a hands-off demo never stalls.
@@ -2039,6 +2048,137 @@ namespace RecoveryTide.Unity
             }
 
             view.SyncEntities(views);
+            DetectCombatFx(z);
+        }
+
+        // ---- R17: derives visual tracer shots from authoritative sim state (unit cooldown resets, tower cadence,
+        // raider auto-fire cooldown resets) and spawns short-lived muzzle-flash / tracer / impact FX in the WorldView.
+        void DetectCombatFx(ZoneState z)
+        {
+            if (view == null || sim == null || z == null) return;
+            long tick = sim.TickCount;
+            if (tick < fxLastTick) { fxUnitCd.Clear(); fxRaiderCd.Clear(); fxRaiderPos.Clear(); fxLastTick = tick; }
+            if (tick == fxLastTick) return;
+
+            // remember raider positions of the previous frame so a shot that killed its target can still draw to the last known spot
+            Dictionary<int, double[]> prevPos = new Dictionary<int, double[]>(fxRaiderPos);
+
+            // ---- friendly units: cooldown resets from <= 0 to def.Interval when the unit fires
+            for (int i = 0; i < z.Units.Count; i++)
+            {
+                UnitState u = z.Units[i];
+                if (u == null || u.Hp <= 0) continue;
+                UnitDef ud = T.Unit(u.Kind);
+                double prev; bool had = fxUnitCd.TryGetValue(u.Id, out prev);
+                fxUnitCd[u.Id] = u.Cooldown;
+                if (!had || ud == null || ud.Dmg <= 0) continue;
+                if (!(u.Cooldown > prev + 0.05 && prev < 0.35 && u.Cooldown > 0.25)) continue;
+                double tx = u.X, ty = u.Y - 1.0; bool found = false;
+                RaiderState r = u.TargetId >= 0 ? FindRaider(z, u.TargetId) : null;
+                if (r != null && r.Hp > 0) { tx = r.X; ty = r.Y; found = true; }
+                if (!found)
+                {
+                    double lim = (ud.Range + 0.6) * (ud.Range + 0.6);
+                    for (int k = 0; k < z.Raiders.Count; k++)
+                    {
+                        RaiderState q = z.Raiders[k];
+                        if (q == null || q.Hp <= 0) continue;
+                        double dx = q.X - u.X, dy = q.Y - u.Y; double d2 = dx * dx + dy * dy;
+                        if (d2 <= lim) { lim = d2; tx = q.X; ty = q.Y; found = true; }
+                    }
+                }
+                if (!found)
+                {
+                    double lim = (ud.Range + 1.2) * (ud.Range + 1.2);
+                    foreach (KeyValuePair<int, double[]> kv in prevPos)
+                    {
+                        double dx = kv.Value[0] - u.X, dy = kv.Value[1] - u.Y; double d2 = dx * dx + dy * dy;
+                        if (d2 <= lim) { lim = d2; tx = kv.Value[0]; ty = kv.Value[1]; found = true; }
+                    }
+                }
+                if (!found) continue;
+                bool heavy = u.Kind == "ifv" || u.Kind == "apc" || u.Kind == "hel";
+                if (u.Kind == "hel")
+                {
+                    view.TracerShot(u.X, u.Y, 0.62f, tx, ty, 0.36f, WorldModels.Hex(0xFFD65A), 0.075f, 0.22f, 0);
+                    view.TracerShot(u.X, u.Y, 0.62f, tx, ty, 0.36f, WorldModels.Hex(0xFFD65A), 0.075f, 0.27f, 0);
+                }
+                else
+                {
+                    view.TracerShot(u.X, u.Y, heavy ? 0.5f : 0.42f, tx, ty, 0.34f, WorldModels.Hex((uint)(heavy ? 0xFFB347 : 0xFFD65A)), heavy ? 0.095f : 0.068f, heavy ? 0.24f : 0.2f, 0);
+                }
+            }
+
+            // ---- defence towers: deterministic 1 s cadence, tick % 20 == (buildingId * 7) % 20; muzzle height 2.05
+            bool gd = sim.HasTech("garrison_doctrine");
+            double towerRange = gd ? Balance.TOWER_RANGE_GARRISON : Balance.TOWER_RANGE;
+            for (int i = 0; i < z.Buildings.Count; i++)
+            {
+                BuildingState b = z.Buildings[i];
+                if (b == null || b.Type != "tower" || !b.Built || b.Destroyed) continue;
+                long phase = (b.Id * 7L) % 20L;
+                long startT = fxLastTick + 1;
+                long rem = ((startT - phase) % 20 + 20) % 20;
+                long firstHit = startT + ((20 - rem) % 20);
+                if (firstHit > tick) continue;
+                double cx = b.Tx + 1.0, cy = b.Ty + 1.0;
+                double bx = cx, by = cy; bool found = false; double lim = towerRange * towerRange;
+                for (int k = 0; k < z.Raiders.Count; k++)
+                {
+                    RaiderState q = z.Raiders[k];
+                    if (q == null || q.Hp <= 0) continue;
+                    double dx = q.X - cx, dy = q.Y - cy; double d2 = dx * dx + dy * dy;
+                    if (d2 <= lim) { lim = d2; bx = q.X; by = q.Y; found = true; }
+                }
+                if (!found)
+                {
+                    double lim2 = (towerRange + 1.0) * (towerRange + 1.0);
+                    foreach (KeyValuePair<int, double[]> kv in prevPos)
+                    {
+                        double dx = kv.Value[0] - cx, dy = kv.Value[1] - cy; double d2 = dx * dx + dy * dy;
+                        if (d2 <= lim2) { lim2 = d2; bx = kv.Value[0]; by = kv.Value[1]; found = true; }
+                    }
+                }
+                if (found) view.TracerShot(cx, cy, 2.05f, bx, by, 0.34f, WorldModels.Hex(0xFF9A3C), 0.12f, 0.28f, 1);
+            }
+
+            // ---- raiders auto-fire (cooldown resets): crimson tracers at units, or at the building they are assaulting
+            for (int i = 0; i < z.Raiders.Count; i++)
+            {
+                RaiderState r = z.Raiders[i];
+                if (r == null || r.Hp <= 0) continue;
+                RaiderDef rd = T.Raider(r.Kind);
+                double prev; bool had = fxRaiderCd.TryGetValue(r.Id, out prev);
+                fxRaiderCd[r.Id] = r.Cooldown;
+                if (!had || rd == null || rd.Dmg <= 0) continue;
+                if (!(r.Cooldown > prev + 0.05 && prev < 0.35 && r.Cooldown > 0.25)) continue;
+                double tx = r.X, ty = r.Y - 1.0; bool found = false;
+                UnitState tu = r.TargetId >= 0 ? FindUnit(z, r.TargetId) : null;
+                if (tu != null && tu.Hp > 0) { tx = tu.X; ty = tu.Y; found = true; }
+                if (!found)
+                {
+                    double lim = (rd.Range + 0.5) * (rd.Range + 0.5);
+                    for (int k = 0; k < z.Units.Count; k++)
+                    {
+                        UnitState q = z.Units[k];
+                        if (q == null || q.Hp <= 0) continue;
+                        double dx = q.X - r.X, dy = q.Y - r.Y; double d2 = dx * dx + dy * dy;
+                        if (d2 <= lim) { lim = d2; tx = q.X; ty = q.Y; found = true; }
+                    }
+                }
+                if (!found)
+                {
+                    BuildingState tb = r.TargetId >= 0 ? FindBuilding(z, r.TargetId) : null;
+                    if (tb != null && !tb.Destroyed) { tx = tb.Tx + 1.0; ty = tb.Ty + 1.0; found = true; }
+                }
+                if (found) view.TracerShot(r.X, r.Y, 0.42f, tx, ty, 0.38f, WorldModels.Hex(0xFF5A3C), 0.068f, 0.2f, 2);
+            }
+
+            // roll the raider position cache (keeps the last position of raiders that died this frame)
+            fxRaiderPos.Clear();
+            for (int i = 0; i < z.Raiders.Count; i++) { RaiderState q = z.Raiders[i]; if (q != null && q.Hp > 0) fxRaiderPos[q.Id] = new double[] { q.X, q.Y }; }
+            if (fxRaiderPos.Count == 0 && prevPos.Count > 0) { /* keep nothing; targets are gone */ }
+            fxLastTick = tick;
         }
 
         // ================================================================ HUD notifications
