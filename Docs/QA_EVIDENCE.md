@@ -10,8 +10,8 @@
 | SimTests (full) | `Tools\LocalPreview\run_sim_tests.ps1 --no-bot` (headless csc) | **SIM CHECKS PASSED (203 passed, 0 failed)** — ~93 s; A1–A48 + R10b |
 | Commander bots | inside `run_sim_tests.ps1` (no `--no-bot`) / `RunAll` | **MVP BOT PASSED · IDLE BOT PASSED · SIM BOT PASSED · REGIONAL BOT PASSED** |
 | Unity gameplay bridge | `RecoveryTestRunner.RunAll` → `RecoveryGameplayTests.RunAll` | **19 passed, 0 failed** |
-| Full Unity batch | `-executeMethod RecoveryTide.EditorTools.RecoveryTestRunner.RunAll` | **exit 0 · 152.7 s · RECOVERY TIDE TESTS PASSED · Build Succeeded 102,350,460 B** → `Build/RecoveryTide.exe` |
-| WebGL2 build | `-buildTarget WebGL -executeMethod RecoveryProjectBuilder.BuildWebGL` | **Build Succeeded · ~45.1 MB · 5 files** (`index.html` custom template + `Build/WebGL.*`) |
+| Full Unity batch | `-executeMethod RecoveryTide.EditorTools.RecoveryTestRunner.RunAll` | **exit 0 · 143.8 s (final re-run) · RECOVERY TIDE TESTS PASSED · Build Succeeded 102,350,460 B** → `Build/RecoveryTide.exe` |
+| WebGL2 build | `-buildTarget WebGL -executeMethod RecoveryProjectBuilder.BuildWebGL` | **Build Succeeded · 45,125,316 B · 5 files** (`index.html` custom template + `Build/WebGL.*`) |
 
 ### Gameplay bridge checks (in-editor batch, EditMode)
 
@@ -42,11 +42,13 @@ RecoveryTide.exe -force-d3d11 -screen-width 1400 -screen-height 900 -screen-full
 - Local static server served `Build/WebGL/` from the custom template; Chromium loaded the page.
 - Browser console (`info` level): `audio: ready clips=39 synth=95.8ms`, `boot ok`, `title screen open (press START or Enter; --title=0 skips)`, `world ready: zone=0 seed=20261218 … trees=317 props=209 massing=80 entities=22 tris=116589 … build=0.06s`, `camera: … tier=0 lockedTier=1`, `gameplay ready: … paused=1`, **0 console errors, 0 exceptions**.
 - Title screen rendered with live AI XO briefing in the canvas. URL query parameters (`?scenario=global&title=0`, `?autoplay=20`, `?mute=1`, `?seed=…`) are parsed on WebGL for shareable links and automated checks.
-- Deployed to GitHub Pages: https://cpyatescy-cmd.github.io/recovery-tide/
+- Query-parameter autoplay smoke in Chromium: `?autoplay=18&audiolog=1&title=0` → `autoplay done: real=18.4s sim_t=23.3 state=Active outcome=playing L=0 built=2 units=3 autopilotSteps=11 clips=39 fired=2 distinct=1 last=build_place`, 0 errors (WebGL software rendering is slower than the Windows build; autopilot and audio event detection both work in-browser).
+- **Deployed live** to GitHub Pages from the `gh-pages` branch: **https://cpyatescy-cmd.github.io/recovery-tide/** — live check returned HTTP 200 (title "Recovery Tide: Logistics Command — play in your browser"); in-browser logs on the live URL: `audio: ready clips=39 synth=92.5ms`, `boot ok`, `boot: args=1 screen=1500x1050 gfx=OpenGLES3`, `title screen open`, `world ready … tris=116589`, `gameplay ready … paused=1`, **0 console errors**. Title screen with live AI XO briefing rendered at 1500×1050 canvas.
+- **Windows release**: `recovery-tide-win64.zip` (39,414,712 B, SHA-256 `92D21EE7844136E1E8D45F971A01107121A5A6890FB67D2E5F15EA1778BF2B15`) uploaded to GitHub Release `v1.0.0`; the zip was extracted to a clean temp folder and its `RecoveryTide.exe -- --autoplay=4` ran cleanly (`world ready … build=0.10s`, `autoplay done: real=4.0s sim_t=16.9 built=1 autopilotSteps=9`, exit 0).
 
 ## 4. Capture QA (windowed D3D11, `--shot`)
 
-All captures exit 0 with zero log exceptions. Gallery in `Docs/previews/` (45 PNGs):
+All captures exit 0 with zero log exceptions. Gallery in `Docs/previews/` (40 PNGs):
 
 | Capture | What it shows |
 | --- | --- |

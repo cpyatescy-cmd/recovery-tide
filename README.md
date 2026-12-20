@@ -124,6 +124,8 @@ Build\RecoveryTide.exe -force-d3d11 -screen-width 1400 -screen-height 900 -scree
 ```
 
 Useful CLI flags (after `--`): `--seed=<int>`, `--demo=<name>`, `--scenario=regional|national|continental|global`, `--title=1|0`, `--autoplay=<real seconds>`, `--audiolog=1`, `--mute=1`, `--audiotest=1`, `--shot=<abs png> --shot-frames=<n>`, `--tab=none`, `--cam=yaw,pitch,d[,fx,fy]`, `--speed=1|2|4`, `--paused=1`, `--save-dir=<dir>`, `--night=1`, `--no-hud`.
+
+**Browser / shareable links:** the WebGL build also accepts the same options as URL query parameters — e.g. `?scenario=global&title=0`, `?autoplay=20&audiolog=1`, `?seed=42`, `?mute=1`. Release packaging: `powershell -File Tools\LocalPreview\package_release.ps1` writes `Build/release/recovery-tide-win64.zip` + SHA-256.
 Demos: `tactical`, `closeup`, `overview_secured`, `raid`, `event_modal`, `ai_xo`, `ai_autopilot`, `settings`, `regional_board`, `national_board`, `national_cyber`, `continental_board`, `globe_command`, `globe_wmd`.
 
 See **[Docs/SCENARIOS.md](Docs/SCENARIOS.md)** for what each demo/scenario sets up.

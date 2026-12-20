@@ -258,7 +258,7 @@ namespace RecoveryTide.Unity
             }
 
             // ---- left column: identity + actions
-            HudTheme.Label(HudTheme.R(72f, 40f, 640f, 16f), "STARFIELD LABS  \u00b7  ULTIMATE AI GAME HACKATHON 2026\u201327  \u00b7  ORIGINAL WORK", HudTheme.LabelCaps, HudTheme.Amber);
+            HudTheme.Label(HudTheme.R(72f, 40f, 760f, 16f), "STARFIELD LABS  \u00b7  ULTIMATE AI GAME HACKATHON 2026\u201327  \u00b7  ORIGINAL WORK", HudTheme.LabelCaps, HudTheme.Amber);
             GUIStyle big = new GUIStyle(HudTheme.ModalTitleLg);
             big.fontSize = Mathf.Max(22, Mathf.RoundToInt(60f * HudTheme.S));
             big.fontStyle = FontStyle.Bold; big.alignment = TextAnchor.UpperLeft; big.wordWrap = false; big.clipping = TextClipping.Overflow;
@@ -612,7 +612,7 @@ namespace RecoveryTide.Unity
             if (HudTheme.Button(bSkip, "SKIP ALL HINTS", true, HudTheme.Muted)) { hintsOff = true; SaveHackathonPrefs(); AudioDirector.Ui("click"); lastClick = "coach_skip"; }
             HudTheme.Tip(bSkip, "Hide coach-marks only. The full checklist stays in OBJECTIVES (O). Re-enable in Settings.");
             Rect bObj = HudTheme.R(316f + 728f - 206f, 54f + 64f, 192f, 18f);
-            HudTheme.LabelC(bObj, "F2 AI XO  \u00b7  F1 CONTROLS  \u00b7  O OBJECTIVES", HudTheme.LabelCaps10, HudTheme.Muted);
+            HudTheme.LabelC(bObj, "F2 AI XO  \u00b7  F1 HELP  \u00b7  O TASKS", HudTheme.LabelCaps10, HudTheme.Muted);
         }
 
         // ================================================================ AI AUTOPILOT BANNER
